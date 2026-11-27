@@ -35,7 +35,6 @@ text-decoration:none;white-space:nowrap}
 .btn:hover{background:var(--head);color:var(--fg)}
 .btn.pri{background:var(--red);border-color:var(--red);color:#fff}
 .btn.pri:hover{background:var(--red-h);color:#fff}
-.btn.dark{background:var(--ink);border-color:var(--ink);color:#fff}
 .btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
 .btn.ghost:hover{background:var(--head);color:var(--fg)}
 .btn.danger{color:var(--bad);border-color:var(--bad);background:transparent}
@@ -49,11 +48,8 @@ font-weight:600;background:var(--head);color:var(--muted);white-space:nowrap}
 .pill.warn{background:var(--gold-bg);color:var(--gold-ink)}
 .pill.bad{background:var(--bad-bg);color:var(--bad)}
 .pill.run{background:var(--info-bg);color:var(--info)}
-.pill.lg{height:30px;padding:0 12px;font-size:13px}
 .dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}
-.eb{display:block;color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.01em;line-height:1.4;
-font-family:Inter,system-ui,sans-serif}
 .in{height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--fg);
 font-size:13px;min-width:0}
 .in:focus-visible{outline:2px solid var(--info);outline-offset:-1px}

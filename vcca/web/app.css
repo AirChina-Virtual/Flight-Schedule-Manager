@@ -19,6 +19,12 @@ code{font-family:var(--mono);font-size:12px}
 .field{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:700;margin:10px 0}
 .field .in{font-weight:400}
 .pill.red{background:var(--red);color:#fff}
+.pill.lg{height:30px;padding:0 12px;font-size:13px}
+.btn.dark{background:var(--ink);border-color:var(--ink);color:#fff}
+.btn.dark:hover{background:var(--ink);color:#fff;filter:brightness(1.2)}
+/* small gray English label under a Chinese title */
+.eb{display:block;color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.01em;line-height:1.4;
+font-family:Inter,system-ui,sans-serif}
 .btn.solid-bad{background:var(--bad);border-color:var(--bad);color:light-dark(#fff,#1b1f24)}
 .bar{height:6px;border-radius:99px;background:var(--head);overflow:hidden}
 .bar>i{display:block;height:100%;border-radius:99px;background:var(--info);transition:width .3s}
