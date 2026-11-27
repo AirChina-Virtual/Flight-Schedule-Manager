@@ -1304,6 +1304,7 @@ def load_inputs(cfg: "Config", log: LogFn = print) -> BuildInputs:
     index = build_observations(cfg, rows, cao_numbers=cao, iata_to_icao=extras.get("iata_to_icao"),
                                search_index=extras.get("search_index"),
                                fetched_numbers=extras.get("fetched_numbers") or ())
+    del rows                    # the raw rows (the largest object of a build) are not needed past this point
     n_season = sum(1 for o in index.obs if o.window == "season")
     log(f"FR24 观测：{len(index.obs)} 条（本季 {n_season}，最新实飞 {ut.ts_utc_str(index.latest_ts)}），剔除 {index.dropped}")
     keys = set(groups) | {v.key for v in vam.commercial_routes}
@@ -1341,11 +1342,12 @@ def idempotency_check(cfg: "Config", inp: BuildInputs, result: BuildResult, *, n
 
 
 def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, write_targets: bool = True) -> Path:
-    """CLI entry for ``vcca_plan.py build``: run the full flow, write <run_dir>/decisions.json, return run_dir.
+    """CLI entry for ``vcca_plan.py build``: run the full flow, write <run_dir>/decisions.json.gz, return run_dir.
 
     Fetch tiers always go to <run_dir>/target_states.json; with ``write_targets`` (default) and the store as data
     source they are also upserted into fr24_cache.db (flight targets only: priority/last_state/reason; the store
     keeps last_ok_at via coalesce, and existing last_ok_at is passed through as well). Reg targets are never touched."""
+    from .config import DECISIONS_GZ
     from .models import dump_decisions
 
     inp = load_inputs(cfg, log)
@@ -1357,7 +1359,7 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
         raise RuntimeError(f"去向核账不平（{len(errs)} 处），未写出 decisions.json")
     log(f"去向核账通过：{len(inp.vamsys.commercial_routes)} 条商业航线各有一个去向")
     run_dir = Path(run_dir) if run_dir else cfg.new_run_dir(create=True)
-    path = dump_decisions(run_dir / "decisions.json", res.meta, res.decisions)
+    path = dump_decisions(run_dir / DECISIONS_GZ, res.meta, res.decisions)
     log("决策：" + ", ".join(f"{k}={v}" for k, v in res.meta.counts.items()))
     log(f"需人工复核：{sum(1 for d in res.decisions if d.needs_review)}；阈值命中：{res.meta.threshold_hits}")
     (run_dir / "target_states.json").write_text(

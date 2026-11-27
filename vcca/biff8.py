@@ -100,8 +100,9 @@ def _decode_rk(rk_val: int):
     return v / 100.0 if div100 else v
 
 
-def read_biff8_sheets(xls_path: str | Path) -> dict[str, list[list]]:
-    wb = extract_cfb_stream(Path(xls_path).read_bytes(), "Workbook")
+def read_biff8_sheets(xls_path: str | Path, *, data: bytes | None = None) -> dict[str, list[list]]:
+    """``data``: the file's bytes when the caller has already read them."""
+    wb = extract_cfb_stream(data if data is not None else Path(xls_path).read_bytes(), "Workbook")
     sheets_meta = []
     sst = []
     i = 0

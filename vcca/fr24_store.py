@@ -270,9 +270,25 @@ class FR24Store:
         if since_ts is not None:
             where.append("coalesce(real_dep, sched_dep, real_arr, sched_arr) >= ?")
             args.append(int(since_ts))
-        q = "SELECT * FROM flight_rows" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY fr24_id"
-        for r in self.conn.execute(q, args):
-            yield _db_row_to_dict(r)
+        # Same dicts as _db_row_to_dict, built straight from plain tuples, and equal values share one object:
+        # sqlite returns a new str / int per cell, and a full-season load (~230k rows x 20 columns of airports,
+        # callsigns, types, sources, fetch times) would otherwise hold millions of duplicates (275 MB -> 150 MB for
+        # 229k rows). The unique fr24_id is left alone.
+        keys = list(ROW_COLS) + ["first_seen", "last_seen", "source"]
+        cols = list(ROW_COLS.values()) + ["first_seen", "last_seen", "source"]
+        q = (f"SELECT fr24_id, {', '.join(cols)} FROM flight_rows" + (" WHERE " + " AND ".join(where) if where else "")
+             + " ORDER BY fr24_id")
+        live = keys.index("status_live")
+        share = {}.setdefault
+        cur = self.conn.cursor()
+        cur.row_factory = None
+        for t in cur.execute(q, args):
+            vals = [v if v is None else share(v, v) for v in t[1:]]
+            if vals[live] is not None:
+                vals[live] = bool(vals[live])
+            d = {"id": t[0]}
+            d.update(zip(keys, vals))
+            yield d
 
     def count_rows(self) -> int:
         return int(self.conn.execute("SELECT count(*) FROM flight_rows").fetchone()[0])

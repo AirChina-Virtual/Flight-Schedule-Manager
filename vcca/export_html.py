@@ -7,18 +7,26 @@ evidence side by side, reasons via models.describe_reason), and a diff against t
 (``diff_runs``: added / removed / changed decisions keyed by vroute_id, else route key + slot).
 The decisions are embedded as one JSON blob and rendered client-side (incremental rendering keeps ~3000 rows fast).
 Light / dark follow ``prefers-color-scheme``; a header button overrides it.
+
+Run folder files (``write_report_files``, written by ``export`` or on first view in the web app): ``report.json.gz``
+= the payload with the table rows only (what the result page loads) and ``report_detail.json.gz`` = the per-row
+detail (plan / VAMSYS / target / FR24 evidence, ~2/3 of the bytes), loaded when a detail pane is first opened.
+``report.html`` is optional (``export --html`` / web download): ``iter_report_html`` streams it from those two files.
 """
 
 from __future__ import annotations
 
+import gzip
 import json
+import os
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 from . import export_csv as XC
 from . import report_summary as RS
-from .models import CATEGORY_ZH, CSV_FILE, Decision, DecisionCategory, RunMeta, load_decisions
+from .config import decisions_file
+from .models import CATEGORY_ZH, CSV_FILE, Decision, DecisionCategory, RunMeta, load_decisions, write_json_gz
 from .util_time import days_to_fd3, ts_utc_date
 
 if TYPE_CHECKING:
@@ -26,6 +34,8 @@ if TYPE_CHECKING:
     from .vamsys import VamsysSnapshot
 
 HTML_NAME = "report.html"
+REPORT_FILE = "report.json.gz"                 # payload without the per-row detail
+DETAIL_FILE = "report_detail.json.gz"          # [detail of row i, ...]
 
 #: RouteTarget fields compared by diff_runs (start/end dates are excluded: they follow the run's effective time)
 DIFF_FIELDS = ("type", "dep", "arr", "days", "fleet_ids", "cost_index", "hidden")
@@ -119,7 +129,10 @@ def _tgt(t, fleet_label) -> dict[str, Any]:
             "ed": t.end_date}
 
 
-def _row(i: int, d: Decision, fleet_label, csv_target: str) -> dict[str, Any]:
+def _row(i: int, d: Decision, fleet_label, csv_target: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(table row, detail) of one decision. The table row has what the table, filters, search and the slot table
+    need; ``cd`` = VAMSYS weekdays when the days change. The detail (loaded on demand) completes ``tgt`` / ``cur``
+    and carries the evidence, plan and reason codes."""
     t = d.target
     det = d.details or {}
     ev = d.evidence
@@ -128,24 +141,31 @@ def _row(i: int, d: Decision, fleet_label, csv_target: str) -> dict[str, Any]:
         plan = {"key": " ".join(d.group_key) if d.group_key else "", "refs": d.plan_refs,
                 "dep": det.get("plan_dep", ""), "arr": det.get("plan_arr", ""),
                 "days": days_to_fd3(det["plan_days"]) if det.get("plan_days") else ""}
+    ch = [{"f": c.field, "o": RS.fmt_value(c.field, c.old), "n": RS.fmt_value(c.field, c.new)} for c in d.changes]
     r: dict[str, Any] = {
         "i": i, "c": str(d.category), "v": d.vroute_id or "", "op": t.op, "cs": t.callsign, "num": t.number,
-        "o": t.orig, "d": t.dest, "ty": t.type, "dep": t.dep, "arr": t.arr,
+        "o": t.orig, "d": t.dest, "dep": t.dep, "arr": t.arr,
         "days": days_to_fd3(t.days) if t.days else "", "conf": str(d.confidence), "rv": int(d.needs_review),
-        "rf": d.review_flags, "rz": [RS.reason_text(x) for x in d.reasons], "rc": [str(x.code) for x in d.reasons],
-        "st": ev.state, "acts": ev.acts, "ra": ev.recent_acts, "la": ev.last_act, "csv": csv_target,
-        "ch": [{"f": c.field, "o": RS.fmt_value(c.field, c.old), "n": RS.fmt_value(c.field, c.new)}
-               for c in d.changes],
-        "tgt": _tgt(t, fleet_label),
-        "cur": _tgt(d.current, fleet_label) if d.current is not None else None,
+        "rf": d.review_flags, "rz": [RS.reason_text(x) for x in d.reasons],
+        "st": ev.state, "acts": ev.acts, "la": ev.last_act, "csv": csv_target, "ch": ch,
+    }
+    if d.plan_refs:
+        r["pr"] = d.plan_refs                                   # searchable
+    tgt = _tgt(t, fleet_label)
+    cur: Any = _tgt(d.current, fleet_label) if d.current is not None else None
+    if cur == tgt:
+        cur = "same"
+    if isinstance(cur, dict) and any(c["f"] == "days" for c in ch):
+        r["cd"] = cur["days"]
+    x: dict[str, Any] = {
+        "ty": t.type, "fl": tgt["fl"], "ci": tgt["ci"], "hid": tgt["hid"], "sd": tgt["sd"], "ed": tgt["ed"],
+        "cur": cur, "ra": ev.recent_acts, "rc": [str(x.code) for x in d.reasons],
         "ev": {"obs": ev.obs, "banks": ev.banks, "ac": ev.ac, "regs": ev.regs, "dates": ev.dates,
                "oo": ev.other_ops, "od": ev.other_ods, "cal": ev.cal},
         "plan": plan, "dap": d.depends_on_airports, "si": d.slot_index,
         "det": {k: v for k, v in det.items() if k not in ("plan_dep", "plan_arr", "plan_days")},
     }
-    if r["cur"] == r["tgt"]:
-        r["cur"] = "same"
-    return r
+    return r, x
 
 
 def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | None" = None, *,
@@ -185,13 +205,18 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
         "summary": summary,
         "csv": [{"key": k, "name": XC.csv_filename(k, n), "n": n} for k, n in csv_plan.counts.items()],
         "cats": cats,
-        "rows": [_row(i, d, fleet_label, csv_target(d)) for i, d in enumerate(decisions)],
+        "rows": [],
         # calendar frame of the per-day FR24 grid: season dates + last day with FR24 data (UTC)
         "cal_range": {"start": meta.season_start, "end": meta.season_end,
                       "latest": ts_utc_date(meta.fr24_latest_ts) if meta.fr24_latest_ts else "",
                       "tol": cfg.thresholds.plan_attach[0] if cfg is not None else 45},
         "diff": None,
+        "detail": [],
     }
+    for i, d in enumerate(decisions):
+        r, x = _row(i, d, fleet_label, csv_target(d))
+        payload["rows"].append(r)
+        payload["detail"].append(x)
     if previous is not None:
         name, prev = previous
         dr = diff_runs(prev, decisions)
@@ -200,8 +225,8 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
 
 
 def previous_run(cfg: "Config", run_dir: Path) -> Path | None:
-    """The newest run older than ``run_dir`` that has a decisions.json (what export diffs against)."""
-    prev = [r for r in cfg.list_runs() if (r / "decisions.json").is_file() and r.name < Path(run_dir).name]
+    """The newest run older than ``run_dir`` that has decisions (what export diffs against)."""
+    prev = [r for r in cfg.list_runs() if decisions_file(r) and r.name < Path(run_dir).name]
     return prev[-1] if prev else None
 
 
@@ -209,10 +234,10 @@ def payload_for_run(cfg: "Config", run_dir: Path, *, prev: str | Path | None = "
                     vamsys: "VamsysSnapshot | None" = None) -> dict[str, Any]:
     """Report payload of one run (shared by ``export`` and the web app).
 
-    prev: "auto" = the previous run with decisions.json (export behaviour), a run name / path = diff against that run,
+    prev: "auto" = the previous run with decisions (export behaviour), a run name / path = diff against that run,
     None = no diff. ``vamsys`` (optional) labels fleets like the exported report."""
     run_dir = Path(run_dir)
-    meta, decisions = load_decisions(run_dir / "decisions.json")
+    meta, decisions = load_decisions(run_dir)
     if prev == "auto":
         prev_dir = previous_run(cfg, run_dir)
     elif prev:
@@ -220,10 +245,60 @@ def payload_for_run(cfg: "Config", run_dir: Path, *, prev: str | Path | None = "
     else:
         prev_dir = None
     previous = None
-    if prev_dir is not None and (prev_dir / "decisions.json").is_file():
-        _, pd = load_decisions(prev_dir / "decisions.json")
+    if prev_dir is not None and decisions_file(prev_dir):
+        _, pd = load_decisions(prev_dir)
         previous = (prev_dir.name, pd)
     return build_payload(meta, decisions, cfg, vamsys=vamsys, previous=previous)
+
+
+def diff_for_runs(run_dir: Path, prev_dir: Path | None) -> dict[str, Any] | None:
+    """``payload["diff"]`` of ``run_dir`` against another run (None without one): the web "compare with" choice."""
+    if prev_dir is None or not decisions_file(prev_dir):
+        return None
+    _, cur = load_decisions(run_dir)
+    _, prev = load_decisions(prev_dir)
+    return {"prev_run": Path(prev_dir).name, **diff_runs(prev, cur)}
+
+
+# =====================================================================================================================
+# run folder files: report.json.gz + report_detail.json.gz
+# =====================================================================================================================
+def report_files_fresh(run_dir: Path) -> bool:
+    """Both report files exist and are not older than the run's decisions."""
+    run_dir = Path(run_dir)
+    dec = decisions_file(run_dir)
+    if dec is None:
+        return False
+    try:
+        t = dec.stat().st_mtime_ns
+        return all((run_dir / n).stat().st_mtime_ns >= t for n in (REPORT_FILE, DETAIL_FILE))
+    except OSError:
+        return False
+
+
+def write_report_files(run_dir: Path, payload: dict[str, Any]) -> list[Path]:
+    """``payload`` -> <run_dir>/report.json.gz (without ``detail``) + report_detail.json.gz. The JSON is also safe to
+    inline in a ``<script type="application/json">`` (``<``, ``>``, ``&`` escaped), so report.html is a plain
+    concatenation. The detail file is written first: a fresh report.json.gz implies a matching detail file."""
+    run_dir = Path(run_dir)
+    out = []
+    main = {k: v for k, v in payload.items() if k != "detail"}
+    for name, obj in ((DETAIL_FILE, payload.get("detail") or []), (REPORT_FILE, main)):
+        p = run_dir / name
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        write_json_gz(tmp, text=_json_for_script(obj))
+        os.replace(tmp, p)
+        out.append(p)
+    return out
+
+
+def ensure_report_files(cfg: "Config", run_dir: Path, *, vamsys: "VamsysSnapshot | None" = None) -> bool:
+    """Write the report files when missing or older than the decisions (diff against the previous run, fleet labels
+    from ``vamsys``). Returns True when they were (re)written."""
+    if report_files_fresh(run_dir):
+        return False
+    write_report_files(run_dir, payload_for_run(cfg, run_dir, vamsys=vamsys))
+    return True
 
 
 def _json_for_script(obj: Any) -> str:
@@ -233,19 +308,57 @@ def _json_for_script(obj: Any) -> str:
             .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
-def render_html(payload: dict[str, Any]) -> str:
-    """Single offline HTML file: shell + inlined report.css / report.js + the payload JSON."""
-    title = f"vCCA 重算报告 {payload['meta'].get('season', '')} {payload['meta'].get('generated_at', '')[:16]}"
+def _html_parts(title: str, data: Iterator[str], detail: Iterator[str]) -> Iterator[str]:
+    """The offline report.html in pieces: shell + inlined report.css / report.js + the two (script-safe) JSON blobs."""
     css, js = report_assets()
     if "</script" in js.lower() or "</style" in css.lower():
         raise ValueError("report.js / report.css must not contain closing script/style tags")
-    parts = {"__TITLE__": _esc(title), "__CSS__": css, "__JS__": js, "__DATA__": _json_for_script(payload)}
-    out, rest = [], _TEMPLATE
-    for key in ("__TITLE__", "__CSS__", "__DATA__", "__JS__"):   # template order; values are never re-scanned
+    parts = {"__TITLE__": iter([_esc(title)]), "__CSS__": iter([css]), "__DATA__": data, "__DETAIL__": detail,
+             "__JS__": iter([js])}
+    rest = _TEMPLATE
+    for key in ("__TITLE__", "__CSS__", "__DATA__", "__DETAIL__", "__JS__"):   # template order; never re-scanned
         head, rest = rest.split(key, 1)
-        out += [head, parts[key]]
-    out.append(rest)
-    return "".join(out)
+        yield head
+        yield from parts[key]
+    yield rest
+
+
+def report_title(meta: dict[str, Any]) -> str:
+    return f"vCCA 重算报告 {meta.get('season', '')} {str(meta.get('generated_at', ''))[:16]}"
+
+
+def render_html(payload: dict[str, Any]) -> str:
+    """Single offline HTML file from an in-memory payload (with ``detail``)."""
+    main = {k: v for k, v in payload.items() if k != "detail"}
+    return "".join(_html_parts(report_title(payload["meta"]), iter([_json_for_script(main)]),
+                               iter([_json_for_script(payload.get("detail") or [])])))
+
+
+def _gz_text(path: Path, chunk: int = 256 * 1024) -> Iterator[str]:
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        while True:
+            s = f.read(chunk)
+            if not s:
+                return
+            yield s
+
+
+def iter_report_html(run_dir: Path, title: str) -> Iterator[bytes]:
+    """report.html streamed from the run's report files (constant memory; the files are already script-safe)."""
+    run_dir = Path(run_dir)
+    for s in _html_parts(title, _gz_text(run_dir / REPORT_FILE), _gz_text(run_dir / DETAIL_FILE)):
+        yield s.encode("utf-8")
+
+
+def write_report_html(run_dir: Path, title: str) -> Path:
+    """<run_dir>/report.html from the report files (``export --html``)."""
+    p = Path(run_dir) / HTML_NAME
+    tmp = p.with_name(p.name + ".tmp")
+    with open(tmp, "wb") as f:
+        for b in iter_report_html(run_dir, title):
+            f.write(b)
+    tmp.replace(p)
+    return p
 
 
 def _esc(s: str) -> str:
@@ -256,8 +369,8 @@ def export_html(run_dir: Path, meta: RunMeta, decisions: Sequence[Decision], cfg
                 *, previous_run_dir: Path | None = None, vamsys: "VamsysSnapshot | None" = None) -> Path:
     """Write <run_dir>/report.html and return its path."""
     previous = None
-    if previous_run_dir is not None and (Path(previous_run_dir) / "decisions.json").is_file():
-        _, prev = load_decisions(Path(previous_run_dir) / "decisions.json")
+    if previous_run_dir is not None and decisions_file(previous_run_dir):
+        _, prev = load_decisions(previous_run_dir)
         previous = (Path(previous_run_dir).name, prev)
     payload = build_payload(meta, decisions, cfg, vamsys=vamsys, previous=previous)
     p = Path(run_dir) / HTML_NAME
@@ -286,10 +399,12 @@ __CSS__
 <body>
 <div id="vcca-report"></div>
 <script type="application/json" id="data">__DATA__</script>
+<script type="application/json" id="detail">__DETAIL__</script>
 <script>
 __JS__
-VccaReport.mount(document.getElementById("vcca-report"), JSON.parse(document.getElementById("data").textContent),
-  {header: true, themeButton: true, hash: true});
+(function(){var D=JSON.parse(document.getElementById("data").textContent);
+D.detail=JSON.parse(document.getElementById("detail").textContent);
+VccaReport.mount(document.getElementById("vcca-report"), D, {header: true, themeButton: true, hash: true});})();
 </script>
 </body>
 </html>

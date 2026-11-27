@@ -31,7 +31,7 @@ flowchart LR
     P["CAAC 计划 .xls"] --> B
     F["FR24 实飞<br/>（fetch 抓取）"] --> B
     V["VAMSYS workspaces.db"] --> B
-    B["build：逐条航线对账<br/>→ decisions.json"] --> E["export：CSV / xlsx / 报告"]
+    B["build：逐条航线对账<br/>→ decisions.json.gz"] --> E["export：CSV / xlsx / 报告"]
     E --> H["人工复核后<br/>导入 FlightOpsDesk"]
     H -. "同步 VAMSYS 后上传新库，再 build 一次：<br/>没有新 CSV = 已对平" .-> V
 ```
@@ -49,9 +49,10 @@ flowchart LR
 
    全局限速（默认 2 次/秒），遇 429 自动降速退避，连续失败 8 次自动停；结果按 FR24 航班 id 累积进缓存，中断后可续抓。
    全机队注册号深扫默认每 7 天一次（`--deep` 手动触发）。
-2. **`build` 计算**：对账（见 1.3–1.5），每条航线一个"决定"，写入 `decisions.json`；同时把每个目标的确定程度回写缓存，
+2. **`build` 计算**：对账（见 1.3–1.5），每条航线一个"决定"，写入 `decisions.json.gz`；同时把每个目标的确定程度回写缓存，
    决定下次 `fetch` 抓谁。
-3. **`export` 导出**：只读 `decisions.json` 生成 CSV、`重算清单.xlsx`、`report.html`、`summary.json`，可对同一次计算重复导出。
+3. **`export` 导出**：只读决策文件，生成 CSV、`重算清单.xlsx`、结果页数据（`report.json.gz` 等）、`summary.json`，
+   可对同一次计算重复导出。
 
 ### 1.3 build 内部流程
 
@@ -189,8 +190,8 @@ python vcca_plan.py migrate-config --from 旧路径/season.toml --write    # 写
 python vcca_plan.py            # 文字菜单
 python vcca_plan.py status     # 配置、计划文件、VAMSYS、账号、缓存新鲜度
 python vcca_plan.py fetch      # 增量抓取 FR24（按 P0/P1/P2 有效期）
-python vcca_plan.py build      # 计算 → seasons/<航季>/output/<时间>/decisions.json
-python vcca_plan.py export     # 生成 xlsx / CSV / report.html / summary.json
+python vcca_plan.py build      # 计算 → seasons/<航季>/output/<时间>/decisions.json.gz
+python vcca_plan.py export     # 生成 xlsx / CSV / 结果页数据 / summary.json（--html 另写 report.html）
 python vcca_plan.py run        # fetch + build + export
 python vcca_plan.py test       # 规则与格式测试（样本数据 tests/fixtures/home；--full：再用 $VCCA_HOME 真实数据只读验收）
 python vcca_plan.py web-user set 名字 | list | delete 名字    # 网页账号
@@ -208,7 +209,7 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 ## 5. 日常流程
 
 1. `run`（或依次 `fetch` → `build` → `export`）。日常增量抓取通常几十到几百个请求。
-2. 在网页"结果"页（或 `output/<时间>/report.html`）浏览：概览、各分类表格、单条航线"计划 / VAMSYS / FR24"对照、与上次运行的差异。
+2. 在网页"结果"页（或从那里下载的离线 `report.html`）浏览：概览、各分类表格、单条航线"计划 / VAMSYS / FR24"对照、与上次运行的差异。
    星期变更在表格里显示为 新增<ins>绿</ins> / 删除<del>红</del>；详情里的"FR24 逐日记录"是 周 × 星期 的日历格：
    绿 = 推荐时段实飞，黄 = 其他时段实飞，红 = 有计划未见实飞，虚线 = 尚未到期的计划，底行是各星期在推荐时段的实飞周数。
    一条航线有多个排期（如 CAO1008）时，详情先列"同航线全部排期" S1…Sn（点行切换），日历里每班后标 Sn 表示归入哪个排期，
@@ -231,8 +232,9 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 | `重算清单.xlsx` | 0 总览 / 1 新增 / 2 调整 / 3 停用 / 4 计划外临时航班 / 5 待观察 / 6 一致 / 7 去回程缺失段 / 8 机队与机场审计 / 9 人工复核 |
 | `0x_*.csv` | FlightOpsDesk 导入文件，列与格式与历史文件一致（CRLF、无 BOM）；文件名末尾是行数 |
 | `*_待复核_*.csv` | 需要人工确认的同格式文件 |
-| `report.html` | 单文件离线报告（浅色/深色） |
-| `decisions.json` | 完整决策（`export` 只读它，可重复导出） |
+| `report.json.gz` / `report_detail.json.gz` | 结果页数据：表格行 / 每行详情（打开详情时才加载） |
+| `report.html` | 单文件离线报告（浅色/深色）：网页"结果"页按需生成下载，或 `export --html` 写入；默认不存 |
+| `decisions.json.gz` | 完整决策（gzip 压缩的 JSON；`export` 只读它，可重复导出）。旧版写的 `decisions.json` 照样能读 |
 | `summary.json` / `run.log` | 数量汇总、告警 |
 | `target_states.json` | 回写给抓取层的分级（同时写入缓存库） |
 
@@ -252,6 +254,11 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 
 浏览器界面：看状态、运行 fetch / build / export / run / test 并看实时日志、浏览结果、改配置、上传数据。
 只用 Python 标准库；结果页与 `report.html` 共用同一个渲染器（`vcca/web/report.js`）。
+
+为了轻量，网页进程本身不做重计算：状态检查、结果数据生成、上传文件校验都在一次性的子进程（`vcca/worker.py`）里完成，
+子进程结束内存就全部还给系统；网页进程只读结果文件（常驻约 20 MB）。CAAC 计划的解析结果缓存在
+`$VCCA_HOME/cache/plan/`（按文件内容识别，内容一变就重新解析；只保留最近用过的 10 份），状态检查结果缓存在 `$VCCA_HOME/state/status/`。
+旧版产生的运行目录（每个约 13 MB）可以用 `vcca_plan.py compact-runs --write` 无损压缩到约 1.5 MB。
 生产环境由 gunicorn 运行 `vcca.webapp:application`（见 deploy/）；账号用 `vcca_plan.py web-user set 名字` 创建
 （存在 `$VCCA_HOME/state/users.toml`，PBKDF2 哈希，不存明文）。
 

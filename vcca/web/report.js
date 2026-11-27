@@ -1,6 +1,7 @@
 /* vCCA result renderer — VccaReport.mount(rootEl, payload, opts)
    Shared by the web app (vcca/web/app.js) and the single-file report.html (export_html inlines this file).
-   payload = export_html.build_payload(...) JSON.
+   payload = export_html.build_payload(...) JSON: rows = table rows; detail[i] = the detail of row i (plan / VAMSYS /
+   target / FR24 evidence), inline in report.html, else fetched once with opts.loadDetail when a detail is opened.
    opts (all optional):
      header      true  -> render title/subtitle header (report.html); false -> caller shows its own
      themeButton true  -> header button cycling auto/light/dark (localStorage "vcca-theme", <html data-theme>)
@@ -10,6 +11,7 @@
      fileUrl(name) -> URL: CSV names become download links
      diffRuns    [run names] offered as "compare with" choices on the diff tab
      onDiffChange(runName) called when another comparison run is picked
+     loadDetail() -> Promise of payload.detail (when the payload has none)
    Returns {destroy(), go(tabId)}. No fixed element ids; everything lives inside rootEl. */
 (function(global){
 "use strict";
@@ -27,6 +29,11 @@ opts=opts||{};
 var ROWS=D.rows, CATS=D.cats, CATZH={}; CATS.forEach(function(c){CATZH[c.code]=c.zh;});
 var PAGE=400;
 var CSVNAME={};(D.csv||[]).forEach(function(c){if(c.key)CSVNAME[c.key]=c.name;});
+var DET=D.detail||null,detP=null;
+/* complete a table row with its detail: r.tgt / r.cur / r.ev / r.plan / ... (as one object per row, as before) */
+function expand(r){if(r.tgt)return r;var x=DET&&DET[r.i]||{};
+ r.tgt={op:r.op,cs:r.cs,num:r.num,o:r.o,d:r.d,ty:x.ty,dep:r.dep,arr:r.arr,days:r.days,fl:x.fl,ci:x.ci,hid:x.hid,sd:x.sd,ed:x.ed};
+ r.cur=x.cur;r.ev=x.ev||{};r.plan=x.plan;r.dap=x.dap;r.si=x.si;r.det=x.det;r.ra=x.ra;r.rc=x.rc||[];return r;}
 root.innerHTML="";
 var box=el("div",{"class":"vr"+(opts.header?"":" embedded")});
 box.innerHTML=(opts.header?'<header class="vr-head"><div><h1 data-r="title"></h1><div class="muted" data-r="subtitle"></div></div><div data-r="hbtns"></div></header>':"")+
@@ -77,11 +84,11 @@ function go(id){if(!TABS.some(function(t){return t[0]===id;}))id="all";cur=id;dr
 /* ---------- weekdays ---------- */
 var WDZH=["一","二","三","四","五","六","日"];
 function fdset(s){var o={};for(var i=0;i<7;i++)if(s&&s.charAt(i)&&s.charAt(i)!==".")o[i]=1;return o;}
-function daysChanged(r){return r.ch.some(function(c){return c.f==="days";})&&r.cur&&r.cur!=="same";}
+function daysChanged(r){return r.cd!=null;}
 /* old -> new weekdays in one string: kept digits plain, added <ins>, dropped <del> */
 function daysDiff(oldS,newS){var a=fdset(oldS),b=fdset(newS),h=[];
  for(var i=0;i<7;i++){var d=String(i+1);h.push(a[i]&&b[i]?d:b[i]?"<ins>"+d+"</ins>":a[i]?"<del>"+d+"</del>":".");}return '<span class="dd">'+h.join("")+"</span>";}
-function daysCell(r){return daysChanged(r)?daysDiff(r.cur.days,r.days):esc(r.days);}
+function daysCell(r){return daysChanged(r)?daysDiff(r.cd,r.days):esc(r.days);}
 function hmMin(s){var m=/^(\d\d):(\d\d)$/.exec(s||"");return m?(+m[1])*60+(+m[2]):null;}
 function circAbs(a,b){var d=Math.abs(a-b)%1440;return Math.min(d,1440-d);}
 function dUTC(s){var p=s.split("-");return Date.UTC(+p[0],+p[1]-1,+p[2]);}
@@ -92,12 +99,12 @@ var DAY=86400000;
 var SIB=null;
 function siblings(r){
  if(!SIB){SIB={};ROWS.forEach(function(x){if(x.c==="AIRPORT_ADD"||!x.cs)return;var k=[x.op,x.cs,x.o,x.d].join("|");(SIB[k]=SIB[k]||[]).push(x);});
-  Object.keys(SIB).forEach(function(k){SIB[k].sort(function(a,b){return (a.tgt.dep||"")<(b.tgt.dep||"")?-1:(a.tgt.dep||"")>(b.tgt.dep||"")?1:a.i-b.i;});});}
+  Object.keys(SIB).forEach(function(k){SIB[k].sort(function(a,b){return (a.dep||"")<(b.dep||"")?-1:(a.dep||"")>(b.dep||"")?1:a.i-b.i;});});}
  return r.cs&&SIB[[r.op,r.cs,r.o,r.d].join("|")]||[r];
 }
 /* index (in sibs) of the slot whose target dep is nearest to hm within tol, else -1 */
 function slotOf(sibs,hm,tol){var m=hmMin(hm),best=-1,bd=1e9;if(m==null)return -1;
- sibs.forEach(function(x,j){var t=hmMin(x.tgt.dep);if(t==null)return;var d=circAbs(m,t);if(d<=tol&&d<bd){bd=d;best=j;}});return best;}
+ sibs.forEach(function(x,j){var t=hmMin(x.dep);if(t==null)return;var d=circAbs(m,t);if(d<=tol&&d<bd){bd=d;best=j;}});return best;}
 
 /* slot table: every schedule of this route side by side, FR24 actuals assigned to the nearest slot */
 function slotTable(r){
@@ -107,7 +114,7 @@ function slotTable(r){
   if(j<0){free++;return;}acts[j]++;if(p[0]>last[j])last[j]=p[0];});
  var h=['<div class="tablebox free"><table><thead><tr><th>排期</th><th>类别</th><th>VAMSYS ID</th><th>起飞</th><th>到达</th><th>星期</th><th>变更</th><th>FR24 实飞</th><th>末次</th><th>复核</th><th>CSV</th></tr></thead><tbody>'];
  sibs.forEach(function(x,j){h.push('<tr data-i="'+x.i+'"'+(x.i===r.i?' class="me"':"")+'><td class="sl">S'+(j+1)+(x.i===r.i?" ◀":"")+'</td><td><span class="tag">'+esc(CATZH[x.c]||x.c)+'</span></td><td class="mono">'+esc(x.v)+
-  '</td><td class="mono">'+esc(x.tgt.dep)+'</td><td class="mono">'+esc(x.tgt.arr)+'</td><td class="mono">'+daysCell(x)+"</td><td>"+
+  '</td><td class="mono">'+esc(x.dep)+'</td><td class="mono">'+esc(x.arr)+'</td><td class="mono">'+daysCell(x)+"</td><td>"+
   x.ch.map(function(c){return '<span class="tag chg">'+esc(c.f)+"</span>";}).join("")+"</td><td>"+acts[j]+'</td><td class="mono">'+esc(last[j])+"</td><td>"+
   (x.rv?'<span class="tag rv">'+esc(x.rf.join(","))+"</span>":"")+"</td><td>"+esc(x.csv)+"</td></tr>");});
  h.push("</tbody></table></div>");
@@ -175,7 +182,7 @@ var COLS=[
 ];
 var sortKey=null,sortDesc=false,shown=PAGE,filters={q:"",op:"",st:"",conf:"",rv:false,chg:false},selIdx=null;
 function val(r,k){if(k==="chg")return r.ch.length;if(k==="why")return r.rz.join(" ");return r[k];}
-function hay(r){if(!r._h)r._h=[r.c,CATZH[r.c],r.v,r.op,r.cs,r.num,r.o,r.d,r.dep,r.arr,r.days,r.st,r.csv,r.rz.join(" "),r.rf.join(" "),r.ch.map(function(c){return c.f;}).join(" "),(r.plan&&r.plan.refs||[]).join(" ")].join(" ").toLowerCase();return r._h;}
+function hay(r){if(!r._h)r._h=[r.c,CATZH[r.c],r.v,r.op,r.cs,r.num,r.o,r.d,r.dep,r.arr,r.days,r.st,r.csv,r.rz.join(" "),r.rf.join(" "),r.ch.map(function(c){return c.f;}).join(" "),(r.pr||[]).join(" ")].join(" ").toLowerCase();return r._h;}
 function current(){
  var list=ROWS;
  if(cur.indexOf("cat:")===0){var c=cur.slice(4);list=list.filter(function(r){return r.c===c;});}
@@ -232,8 +239,16 @@ var FIELDS=[["op","航司"],["cs","呼号"],["num","班号"],["o","起飞机场"
 var FMAP={orig:"o",dest:"d",type:"ty",callsign:"cs",number:"num",fleet_ids:"fl",cost_index:"ci",start_date:"sd",end_date:"ed",dep:"dep",arr:"arr",days:"days",hidden:"hid"};
 function closeDetail(){DETAIL.classList.remove("open");DETAIL.setAttribute("aria-hidden","true");}
 function openDetail(i){
- selIdx=i;var r=ROWS[i];VIEW.querySelectorAll("tbody tr.sel").forEach(function(x){x.classList.remove("sel");});
+ selIdx=i;VIEW.querySelectorAll("tbody tr.sel").forEach(function(x){x.classList.remove("sel");});
  var t=VIEW.querySelector('tbody tr[data-i="'+i+'"]');if(t)t.classList.add("sel");
+ if(!DET&&opts.loadDetail){
+  DETAIL.innerHTML='<button class="btn close" data-r="close">关闭 ✕</button><div class="muted">加载详情…</div>';
+  DETAIL.classList.add("open");DETAIL.setAttribute("aria-hidden","false");
+  if(!detP)detP=opts.loadDetail().then(function(d){DET=d||[];},function(e){detP=null;throw e;});
+  detP.then(function(){if(selIdx===i&&box.isConnected)openDetail(i);},function(e){
+   if(selIdx===i)DETAIL.innerHTML='<button class="btn close" data-r="close">关闭 ✕</button><div class="warn">详情加载失败：'+esc(e&&e.message||e)+"</div>";});
+  return;}
+ var r=expand(ROWS[i]);
  var cur=r.cur==="same"?r.tgt:r.cur,chg={};r.ch.forEach(function(c){chg[FMAP[c.f]||c.f]=1;});
  var p=r.plan||{},ev=r.ev;
  var planCol={op:r.plan?(p.key.split(" ")[0]||""):"",cs:r.plan?(p.key.split(" ")[1]||""):"",o:r.plan?(p.key.split(" ")[2]||""):"",d:r.plan?(p.key.split(" ")[3]||""):"",
@@ -245,10 +260,10 @@ function openDetail(i){
   '<div class="muted">VAMSYS ID '+esc(r.v||"—")+" · 置信度 "+esc(r.conf)+" · CSV "+(r.csv?csvCell(r):"不导出")+(r.si?" · 时段 "+esc(r.si):"")+"</div>",
   "<h2>计划 / VAMSYS / 推荐 / FR24</h2>",'<div class="grid4"><div class="h"></div><div class="h">CAAC 计划</div><div class="h">VAMSYS 现行</div><div class="h">推荐（目标）</div><div class="h">FR24 证据</div>'];
  FIELDS.forEach(function(f){var k=f[0],c=chg[k]?" chg":"";
-  h.push('<div class="k">'+esc(f[1])+"</div><div>"+esc(planCol[k]||"")+"</div><div"+(c?' class="chg"':"")+">"+esc(cur?cur[k]:"—")+"</div><div"+(c?' class="chg"':"")+">"+(k==="days"&&daysChanged(r)?daysDiff(r.cur.days,r.tgt.days):esc(r.tgt[k]))+"</div><div>"+esc(frCol[k]||"")+"</div>");});
+  h.push('<div class="k">'+esc(f[1])+"</div><div>"+esc(planCol[k]||"")+"</div><div"+(c?' class="chg"':"")+">"+esc(cur?cur[k]:"—")+"</div><div"+(c?' class="chg"':"")+">"+(k==="days"&&daysChanged(r)?daysDiff(r.cd,r.tgt.days):esc(r.tgt[k]))+"</div><div>"+esc(frCol[k]||"")+"</div>");});
  h.push("</div>");
  if(r.ch.length){h.push("<h2>变更</h2><ul class=\"reasons\">");r.ch.forEach(function(c){h.push("<li><b>"+esc(c.f)+"</b>："+
-  (c.f==="days"&&daysChanged(r)?daysDiff(r.cur.days,r.tgt.days)+" <span class=\"muted\">（"+esc(c.o)+" → "+esc(c.n)+"）</span>":esc(c.o)+" → "+esc(c.n))+"</li>");});h.push("</ul>");}
+  (c.f==="days"&&daysChanged(r)?daysDiff(r.cd,r.tgt.days)+" <span class=\"muted\">（"+esc(c.o)+" → "+esc(c.n)+"）</span>":esc(c.o)+" → "+esc(c.n))+"</li>");});h.push("</ul>");}
  var stH=slotTable(r);if(stH)h.push("<h2>同航线全部排期（"+siblings(r).length+"）</h2>"+stH);
  var calH=calendar(r);if(calH)h.push("<h2>FR24 逐日记录</h2>"+calH);
  h.push("<h2>原因</h2><ul class=\"reasons\">");r.rz.forEach(function(z,j){h.push("<li>"+esc(z)+(r.rf.indexOf(r.rc[j])>=0?' <span class="tag rv">复核</span>':"")+' <span class="muted mono">'+esc(r.rc[j])+"</span></li>");});h.push("</ul>");

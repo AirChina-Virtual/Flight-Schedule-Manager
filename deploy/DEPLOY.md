@@ -121,6 +121,14 @@ sudo vcca update
 重启会中断正在运行的任务（下次启动标记为"中断"；fetch 已抓的数据不会丢，重新运行即可续抓）。
 nginx 站点不会被更新改动。
 
+从 2026-11-27 之前的版本更新后，可以把已有的运行目录压缩一次（无损：`decisions.json` 改存为 `.gz`，删除可随时重新生成的
+`report.html`，每个目录约 13 MB → 1.5 MB）。先预览，再执行：
+
+```bash
+sudo vcca compact-runs
+sudo vcca compact-runs --write
+```
+
 ## 7. 挂在已有 nginx 站点的子路径下（例如 `/plan/`）
 
 适用于：服务器上已经有一个 nginx 站点（自己的域名、证书，可能还有别的应用），

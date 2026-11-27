@@ -3,8 +3,9 @@
     python vcca_plan.py                      text menu
     python vcca_plan.py status               config, plan files, VAMSYS, credentials, FR24 cache
     python vcca_plan.py fetch [--deep] [--flights CA1,CA2] [--regs B-1,B-2] [--boards ZBAA] [--search] [--dry-run]
-    python vcca_plan.py build                compute -> output/<time>/decisions.json
-    python vcca_plan.py export [--run NAME]  decisions.json -> xlsx / csv / html / summary
+    python vcca_plan.py build                compute -> output/<time>/decisions.json.gz
+    python vcca_plan.py export [--run NAME]  decisions -> xlsx / csv / report data / summary (--html: report.html)
+    python vcca_plan.py compact-runs [--write]  shrink older run folders (gzip decisions, drop report.html)
     python vcca_plan.py run [--deep]         fetch + build + export
     python vcca_plan.py test [--full]        unittest discovery in tests/ (fixture data; --full: real $VCCA_HOME, read only)
     python vcca_plan.py serve [--port 8770]  development web server on 127.0.0.1 (production: gunicorn)
@@ -81,23 +82,32 @@ def cmd_build(args) -> int:
 
 
 def cmd_export(args) -> int:
-    """decisions.json of one run (default: latest) -> xlsx + FlightOpsDesk CSVs + report.html + summary.json."""
+    """Decisions of one run (default: latest) -> xlsx + FlightOpsDesk CSVs + report.json.gz / report_detail.json.gz
+    (the result page; ``--html``: also the single-file report.html) + summary.json."""
     from vcca import export_csv, export_html, export_xlsx, report_summary, vamsys
     from vcca.models import load_decisions
 
     cfg = _load_cfg(args)
     run_dir = cfg.resolve_run(getattr(args, "run", None))
-    if run_dir is None or not (run_dir / "decisions.json").is_file():
-        print(f"找不到含 decisions.json 的运行目录（{getattr(args, 'run', None) or '最新'}），请先 build。")
+    if run_dir is None or not C.has_decisions(run_dir):
+        print(f"找不到含决策文件的运行目录（{getattr(args, 'run', None) or '最新'}），请先 build。")
         return 1
     log = report_summary.setup_run_log(run_dir)
     log.info("export %s", run_dir)
-    meta, decisions = load_decisions(run_dir / "decisions.json")
+    meta, decisions = load_decisions(run_dir)
     vs = vamsys.load_vamsys(cfg)
-    prev = [r for r in cfg.list_runs() if (r / "decisions.json").is_file() and r.name < run_dir.name]
+    prev_dir = export_html.previous_run(cfg, run_dir)
     paths = [export_xlsx.export_xlsx(run_dir, meta, decisions, cfg, vs)]
-    paths.append(export_html.export_html(run_dir, meta, decisions, cfg, previous_run_dir=prev[-1] if prev else None,
-                                         vamsys=vs))
+    previous = (prev_dir.name, load_decisions(prev_dir)[1]) if prev_dir else None
+    payload = export_html.build_payload(meta, decisions, cfg, vamsys=vs, previous=previous)
+    del previous
+    paths += export_html.write_report_files(run_dir, payload)
+    del payload
+    html = run_dir / export_html.HTML_NAME
+    if getattr(args, "html", False):
+        paths.append(export_html.write_report_html(run_dir, export_html.report_title(meta.to_dict())))
+    elif html.is_file():
+        html.unlink()               # an older export's report.html would no longer match; the web app streams it
     csv_plan = export_csv.plan_csv(meta, decisions, cfg)
     warnings = list(csv_plan.warnings)
     rc = 0
@@ -133,6 +143,65 @@ def cmd_run(args) -> int:
     print(f"decisions.json -> {run_dir}")
     args.run = str(run_dir)
     return cmd_export(args)
+
+
+def cmd_compact_runs(args) -> int:
+    """Shrink run folders written before the lightweight format: decisions.json -> decisions.json.gz (same content,
+    compact), report.json.gz / report_detail.json.gz written, report.html removed (the web app streams it; ``export
+    --html`` writes it again). Lossless; preview unless --write."""
+    from vcca import export_html as H, vamsys
+    from vcca.models import read_json_any, write_json_gz
+
+    seasons = [C.load_config(args.season, strict=False).season_dir] if args.season else C.discover_seasons()
+    total_before = total_after = 0
+    for sdir in seasons:
+        cfg = C.load_config(sdir, strict=False, derive_dates=False)
+        vs = None
+        for rd in cfg.list_runs():
+            old_json, html = rd / C.DECISIONS_JSON, rd / H.HTML_NAME
+            todo = []
+            if old_json.is_file() and not (rd / C.DECISIONS_GZ).is_file():
+                todo.append("decisions.json -> .gz")
+            if C.has_decisions(rd) and not H.report_files_fresh(rd):
+                todo.append("报告数据")
+            if html.is_file():
+                todo.append("删除 report.html")
+            if not todo:
+                continue
+            before = sum(f.stat().st_size for f in rd.iterdir() if f.is_file())
+            if args.write:
+                if old_json.is_file() and not (rd / C.DECISIONS_GZ).is_file():
+                    data = read_json_any(old_json)
+                    tmp = rd / (C.DECISIONS_GZ + ".tmp")
+                    write_json_gz(tmp, data)
+                    if read_json_any(tmp) != data:
+                        tmp.unlink()
+                        raise RuntimeError(f"{rd.name}: 压缩后内容不一致，未改动")
+                    tmp.replace(rd / C.DECISIONS_GZ)
+                    del data
+                    old_json.unlink()
+                if C.has_decisions(rd) and not H.report_files_fresh(rd):
+                    if vs is None:
+                        try:
+                            vs = vamsys.load_vamsys(cfg)
+                        except Exception:  # noqa: BLE001 - labels fall back to fleet IDs
+                            vs = False
+                    H.ensure_report_files(cfg, rd, vamsys=vs or None)
+                html.unlink(missing_ok=True)
+                after = sum(f.stat().st_size for f in rd.iterdir() if f.is_file())
+            else:
+                after = before
+            total_before += before
+            total_after += after
+            print(f"{sdir.name}/{rd.name}: {'；'.join(todo)}" +
+                  (f"  {before / 2**20:.1f} MB -> {after / 2**20:.1f} MB" if args.write else f"  ({before / 2**20:.1f} MB)"))
+    if not total_before:
+        print("没有需要压缩的运行目录。")
+    elif args.write:
+        print(f"合计 {total_before / 2**20:.1f} MB -> {total_after / 2**20:.1f} MB")
+    else:
+        print(f"合计 {total_before / 2**20:.1f} MB。加 --write 执行（无损，可随时重新导出）。")
+    return 0
 
 
 def cmd_test(args) -> int:
@@ -261,7 +330,7 @@ def cmd_migrate_config(args) -> int:
 
 COMMANDS = {"status": cmd_status, "fetch": cmd_fetch, "build": cmd_build, "export": cmd_export,
             "run": cmd_run, "test": cmd_test, "serve": cmd_serve, "web-user": cmd_web_user,
-            "migrate-config": cmd_migrate_config}
+            "migrate-config": cmd_migrate_config, "compact-runs": cmd_compact_runs}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -276,9 +345,12 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--boards", help="抓这些机场看板（逗号分隔 ICAO）")
     f.add_argument("--search", action="store_true", help="刷新搜索索引")
     f.add_argument("--dry-run", action="store_true", help="只列出将抓的目标与请求数")
-    sub.add_parser("build", help="计算 → output/<时间>/decisions.json")
-    e = sub.add_parser("export", help="decisions.json → xlsx / csv / html / summary")
+    sub.add_parser("build", help="计算 → output/<时间>/decisions.json.gz")
+    e = sub.add_parser("export", help="决策 → xlsx / csv / 报告数据 / summary")
     e.add_argument("--run", help="运行目录名（默认最新）")
+    e.add_argument("--html", action="store_true", help="另写单文件离线报告 report.html")
+    cr = sub.add_parser("compact-runs", help="压缩旧运行目录（decisions.json → .gz，删 report.html；默认只预览）")
+    cr.add_argument("--write", action="store_true", help="执行（默认只列出）")
     r = sub.add_parser("run", help="fetch + build + export")
     r.add_argument("--deep", action="store_true")
     t = sub.add_parser("test", help="运行规则测试")

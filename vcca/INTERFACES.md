@@ -37,13 +37,15 @@ settings.toml + season.toml + rules/*.toml ($VCCA_HOME) ──> config.load_conf
            evidence.build_all_evidence(keys, index, cfg) ──> {RouteKey: Evidence(state, banks: [Bank])}
            fleets.recommend_fleets / audit_fleets
            reconcile.reconcile(cfg, plan, groups, gaps, vamsys, evidence, index) ──> BuildResult
-           check_closure() -> models.dump_decisions(run_dir/'decisions.json', meta, decisions)
+           check_closure() -> models.dump_decisions(run_dir/'decisions.json.gz', meta, decisions)
            store.upsert_targets(result.target_states)          (refresh tiers for next fetch)
- export: models.load_decisions(run_dir/'decisions.json') ──> (RunMeta, [Decision])
-           export_xlsx.export_xlsx / export_csv.export_csv / export_html.export_html / report_summary.write_summary
+ export: models.load_decisions(run_dir) ──> (RunMeta, [Decision])      (decisions.json.gz, or legacy decisions.json)
+           export_xlsx.export_xlsx / export_csv.export_csv / export_html.write_report_files / report_summary.write_summary
 ```
 
-`build` writes; `export` only reads `decisions.json` (re-exportable). Run dir: `cfg.new_run_dir()` =
+`build` writes; `export` only reads the decisions (re-exportable). `config.decisions_file(run_dir)` /
+`has_decisions(run_dir)` find `decisions.json.gz` (compact gzip, written since 2026-11-27) or a legacy indented
+`decisions.json`; `models.read_json_any` reads either. Run dir: `cfg.new_run_dir()` =
 `<season>/output/<YYYY-MM-DD_HHMM>/` (BJT clock); `cfg.latest_run()`, `cfg.resolve_run(name)`.
 
 ## Implemented modules
@@ -164,10 +166,18 @@ appears in exactly one decision whose category ∈ `VROUTE_CATEGORIES`.
 
 ### `export_html` (additions)
 - `payload_for_run(cfg, run_dir, *, prev="auto"|run name|path|None, vamsys=None) -> dict` — `load_decisions` + previous run (`previous_run(cfg, run_dir)` for "auto") + `build_payload`; shared by export and the web app. Payload `csv[]` entries now also carry `key` (file key → name).
-- `render_html(payload)` inlines `vcca/web/report.css` + `report.js` (`report_assets()`) into a single offline file; the JS is `VccaReport.mount(rootEl, payload, opts)`.
+- `build_payload` rows are split: `rows[i]` = table row (what the table, filters, search and slot table use; `cd` = VAMSYS weekdays when the days change, `pr` = plan refs) and `detail[i]` = `{ty, fl, ci, hid, sd, ed, cur, ra, rc, ev, plan, dap, si, det}`.
+- Run folder files: `write_report_files(run_dir, payload)` -> `report.json.gz` (payload without `detail`, diff against the previous run) + `report_detail.json.gz`; JSON is script-safe (`<>&` escaped). `report_files_fresh(run_dir)` (both not older than the decisions), `ensure_report_files(cfg, run_dir, vamsys=)`, `diff_for_runs(run_dir, prev_dir)`.
+- `render_html(payload)` / `iter_report_html(run_dir, title)` (streamed from the two files) / `write_report_html(run_dir, title)` (`export --html`): single offline file inlining `vcca/web/report.css` + `report.js` (`report_assets()`) and both JSON blobs.
+
+### `worker`
+- `python -m vcca.worker <task>` (JSON arguments on stdin, `{"ok", "result"|"error", "type"}` on stdout): tasks `status`, `report`, `diff`, `check_plan`, `vamsys_check`. `run_task(task, args)` is the web side (raises `WorkerError`; `VCCA_WORKER_INPROCESS=1` runs in-process). Heavy, short-lived work stays out of the long-lived web process.
+
+### `caac` plan cache
+- `read_plan_tables(path)` (used by `iter_plan_rows`) caches the parsed tables in `$VCCA_HOME/cache/plan/<sha1(content)>.json.gz` (so the upload check's parse of the temporary file also serves the final file), newest-used `PLAN_CACHE_KEPT` (10) kept; `VCCA_PLAN_CACHE=0` disables it (the tests do).
 
 ### `web/report.js` — `VccaReport`
-- `mount(root, payload, opts) -> {go(tab), destroy()}`; `opts`: `header`, `themeButton`, `hash` (report.html: all true), `tab`, `onTab(id)`, `fileUrl(name)` (CSV names become links), `diffRuns[]` + `onDiffChange(run)` (compare with any earlier run). No fixed element ids. Theme helpers `applyTheme/getTheme/setTheme` (localStorage `vcca-theme`, `<html data-theme>`), CSS tokens in `report.css` shared with `app.css`.
+- `mount(root, payload, opts) -> {go(tab), destroy()}`; `opts`: `header`, `themeButton`, `hash` (report.html: all true), `tab`, `onTab(id)`, `fileUrl(name)` (CSV names become links), `diffRuns[]` + `onDiffChange(run)` (compare with any earlier run), `loadDetail()` -> Promise of `payload.detail` (fetched once, when a detail pane is first opened; report.html has it inline). No fixed element ids. Theme helpers `applyTheme/getTheme/setTheme` (localStorage `vcca-theme`, `<html data-theme>`), CSS tokens in `report.css` shared with `app.css`.
 
 ### `jobs`
 - `JobManager(state_dir, *, python=sys.executable, script=<code dir>/vcca_plan.py, grace_s=10, kill_s=5)`: `start(cmd, season, opts, user=) -> job` (raises `JobBusy` when one is running, `ValueError` for anything not whitelisted), `current()`, `get(id)`, `list(limit)`, `read_log(id, since=byte) -> {text, next, job}`, `cancel(id)`, `wait(id, timeout)`, `shutdown()`.
@@ -178,7 +188,7 @@ appears in exactly one decision whose category ∈ `VROUTE_CATEGORIES`.
 ### `webapp`
 - WSGI `application` (gunicorn `vcca.webapp:application`, **1 worker**, threads) / `create_app(state_dir) -> App` (state dir default `$VCCA_HOME/state`); `vcca_plan.py serve` runs it on wsgiref + threads, 127.0.0.1 only (development).
 - Accounts `STATE_DIR/users.toml` (`hash_password` PBKDF2-SHA256, `set_user`, `delete_user`, `load_users`); sessions `STATE_DIR/sessions.json` (sha256 of the token), cookie `vcca_session` (HttpOnly, SameSite=Strict, Secure over HTTPS / `X-Forwarded-Proto` when `VCCA_TRUST_PROXY=1`), 12 h; writes need header `X-VCCA-CSRF`; failed logins locked out per IP (2^(n-3) s, max 300).
-- API: see the module docstring (`/api/login|logout|me`, `/api/seasons`, `/api/status`, `/api/runs[/<run>[/report|/zip]]`, `/files/<season>/<run>/<file>`, `/api/jobs[/<id>[/cancel]]`, `/api/config[/history|validate|save|restore]`, `/api/data`, `/api/upload/vamsys|plan|fr24cache`, `/api/vamsys/workspace`). `/api/config` also returns `effective` (`config.effective_values`). Errors are JSON `{error, ...}` with 400/401/403/404/409/413/422/429.
+- API: see the module docstring (`/api/login|logout|me`, `/api/seasons`, `/api/status`, `/api/runs[/<run>[/report|/report/detail|/report.html|/diff?prev=|/zip]]`, `/files/<season>/<run>/<file>`, `/api/jobs[/<id>[/cancel]]`, `/api/config[/history|validate|save|restore]`, `/api/data`, `/api/upload/vamsys|plan|fr24cache`, `/api/vamsys/workspace`). `/api/config` also returns `effective` (`config.effective_values`). Errors are JSON `{error, ...}` with 400/401/403/404/409/413/422/429.
 - Config files (`CONFIG_KEYS`): `settings` ($VCCA_HOME/settings.toml), `season`, `airport_grades`, `fleets`. Save: mtime check (409) → TOML syntax (line/col) → full `load_config` via `text_overrides` (settings.toml without any season: syntax + known keys only) → backup to `$VCCA_HOME/.config_history/`, `<season>/.config_history/` or `rules/.history/` → atomic write → re-check from disk (restore backup on failure).
 - Uploads (raw request body, `X-Filename` for .xls; fixed limit `MAX_UPLOAD_BYTES` = 512 MB): VAMSYS — SQLite header → temp file → `vamsys.slim_copy` (only `workspaces`, `workspace_revisions`, `resource_rows` + their indexes; `secrets`, `app_settings`, `batch_*`, `resource_history_*`, `resource_metadata` dropped; VACUUM) → every workspace loaded with `vamsys.load_vamsys` → old file renamed `workspaces.<time>.db` (5 kept) → atomic replace; response lists `workspaces[{id,name,revision,storage_revision,routes,ok}]`, `selected` (`vamsys.pick_workspace`: configured, else named "vCCA", else the only one), `needs_selection`. `POST /api/vamsys/workspace {season, workspace_id}` writes `[vamsys] workspace_id` into settings.toml through the config save path. FR24 cache — SQLite header → `fr24_store.validate_db` → WAL checkpoint of the old file → renamed `fr24_cache.<time>.db` (3 kept) → atomic replace. Plan — OLE header + `caac.iter_plan_rows` → old copy to `<season>/.plan_history/` → optional `plan_files` (+ `plan_groups`) update through the config save path. Both refused (409) while a job runs.
 - Security headers: CSP `default-src 'self'` (no inline script), `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`; path parameters regex-checked and files served only when listed directly in their run folder.

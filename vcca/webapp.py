@@ -1,7 +1,9 @@
 """vCCA web front end — a pure standard-library WSGI application.
 
 Server:  ``gunicorn --workers 1 --threads 8 vcca.webapp:application`` behind nginx (see deploy/). One process only:
-         the job state, sessions cache and report cache live in this process (jobs/sessions are also on disk).
+         the job state and sessions live in this process (jobs/sessions are also on disk). Heavy one-off work
+         (status, report files, diffs, upload checks) runs in short-lived vcca.worker children, so this process
+         stays small; it serves their (cached) results.
 Dev:     ``vcca_plan.py serve`` (wsgiref + threads, 127.0.0.1:8770). Data: ``$VCCA_HOME`` (vcca.config).
 
 Accounts: ``$VCCA_HOME/state/users.toml`` (PBKDF2-SHA256 + salt), managed with ``vcca_plan.py web-user set <name>``.
@@ -14,7 +16,12 @@ Routes (all JSON unless noted; everything except /, /static/*, /api/login needs 
   POST /api/login  /api/logout   GET /api/me
   GET  /api/seasons            POST /api/seasons {name, copy_from}
   GET  /api/status?season=     (vcca.status.collect_status)
-  GET  /api/runs?season=       GET /api/runs/<run>?season=     GET /api/runs/<run>/report?season=&prev=auto|none|<run>
+  GET  /api/runs?season=       GET /api/runs/<run>?season=
+  GET  /api/runs/<run>/report?season=          report.json.gz of the run (table rows + diff against the previous run)
+  GET  /api/runs/<run>/report/detail?season=   report_detail.json.gz (per-row detail; loaded when a detail is opened)
+       (both written by export, or by a worker child on first view; served as stored gzip with an ETag)
+  GET  /api/runs/<run>/report.html?season=     single-file offline report, streamed from those two files
+  GET  /api/runs/<run>/diff?season=&prev=<run>|none                {"diff": ...} against another run
   GET  /api/runs/<run>/zip?season=                          (zip download)
   GET  /files/<season>/<run>/<file>                         (download one file of a run folder)
   GET  /api/jobs   POST /api/jobs {cmd, season, opts}   GET /api/jobs/<id>?since=<byte>   POST /api/jobs/<id>/cancel
@@ -54,10 +61,14 @@ from typing import Any, Callable, Iterable
 
 from . import config as C
 from .jobs import JobBusy, JobManager, RUN_RE, SEASON_RE
+from .worker import WorkerError, run_task
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 USERS_FILE = "users.toml"
 SESSIONS_FILE = "sessions.json"
+STATUS_SUBDIR = "status"            # $VCCA_HOME/state/status/<season>.json: last status result + its file signature
+STATUS_REFRESH_S = 300              # older results are served at once and refreshed in the background
+DIFF_CACHE_KEPT = 4
 COOKIE = "vcca_session"
 CSRF_HEADER = "HTTP_X_VCCA_CSRF"
 SESSION_TTL_S = 12 * 3600
@@ -351,9 +362,11 @@ class App:
         self._lock = threading.RLock()
         self._sessions: dict[str, dict] = self._load_sessions()
         self._fails: dict[str, list[float]] = {}            # ip -> [count, locked_until]
-        self._report_cache: dict[tuple, bytes] = {}         # key -> gzipped JSON
-        self._status_cache: dict[str, tuple[tuple, float, dict]] = {}
-        self._vamsys_cache: tuple[tuple, Any] | None = None
+        # heavy work runs in vcca.worker child processes; this process keeps only small results
+        self._status_cache: dict[str, tuple[str, float, dict]] = {}     # season -> (signature, computed at, data)
+        self._diff_cache: dict[tuple, bytes] = {}           # (season, run, mtime, prev, mtime) -> gzipped JSON
+        self._task_locks: dict[str, threading.Lock] = {}    # one child per key at a time (single flight)
+        (self.state_dir / STATUS_SUBDIR).mkdir(exist_ok=True)
         self._write_lock = threading.RLock()                # config saves / uploads, one at a time (re-entrant:
                                                             # a plan upload may also update season.toml)
         self.routes: list[tuple[str, re.Pattern, Callable, bool]] = [
@@ -368,6 +381,9 @@ class App:
             ("GET", re.compile(r"/api/runs"), self.h_runs, True),
             ("GET", re.compile(r"/api/runs/(?P<run>[^/]+)"), self.h_run, True),
             ("GET", re.compile(r"/api/runs/(?P<run>[^/]+)/report"), self.h_report, True),
+            ("GET", re.compile(r"/api/runs/(?P<run>[^/]+)/report/detail"), self.h_report_detail, True),
+            ("GET", re.compile(r"/api/runs/(?P<run>[^/]+)/report\.html"), self.h_report_html, True),
+            ("GET", re.compile(r"/api/runs/(?P<run>[^/]+)/diff"), self.h_diff, True),
             ("GET", re.compile(r"/api/runs/(?P<run>[^/]+)/zip"), self.h_zip, True),
             ("GET", re.compile(r"/files/(?P<season>[^/]+)/(?P<run>[^/]+)/(?P<name>[^/]+)"), self.h_file, True),
             ("GET", re.compile(r"/api/jobs"), self.h_jobs, True),
@@ -591,36 +607,103 @@ class App:
 
     def h_status(self, req: Request) -> Response:
         sdir = self._season_dir(req.query.get("season"))
-        from .status import collect_status
-
-        sig = self._status_signature(sdir)
-        with self._lock:
-            hit = self._status_cache.get(sdir.name)
-        if hit and hit[0] == sig and time.time() - hit[1] < 60 and req.query.get("refresh") != "1":
-            data = hit[2]
-        else:
-            data = collect_status(sdir)
-            with self._lock:
-                self._status_cache[sdir.name] = (sig, time.time(), data)
+        data = self._status_data(sdir, force=req.query.get("refresh") == "1")
         out = dict(data)
         out["job"] = self.jobs.current()
         out["server_time"] = time.time()
         out["server_tz"] = time.strftime("%z")
         return json_response(out)
 
-    def _status_signature(self, sdir: Path) -> tuple:
+    # status = vcca.status.collect_status, computed by a worker child and kept (memory + state/status/<season>.json)
+    # until one of the files it depends on changes; a result older than STATUS_REFRESH_S is served at once and
+    # recomputed in the background (FR24 staleness depends on the clock).
+    def _status_data(self, sdir: Path, *, force: bool = False) -> dict:
+        sig = self._status_signature(sdir)
+        with self._lock:
+            hit = self._status_cache.get(sdir.name)
+        if hit is None:
+            hit = self._status_from_disk(sdir.name)
+        if hit and hit[0] == sig and not force:
+            if time.time() - hit[1] > STATUS_REFRESH_S:
+                threading.Thread(target=self._status_refresh_quiet, args=(sdir,), daemon=True).start()
+            return hit[2]
+        return self._status_compute(sdir, sig, wait=True)
+
+    def _status_refresh_quiet(self, sdir: Path) -> None:
+        try:
+            self._status_compute(sdir, self._status_signature(sdir), wait=False)
+        except Exception:  # noqa: BLE001 - background refresh; the next request tries again
+            traceback.print_exc()
+
+    def _status_compute(self, sdir: Path, sig: str, *, wait: bool) -> dict | None:
+        lock = self._task_lock(f"status:{sdir.name}")
+        if not lock.acquire(blocking=wait):
+            return None                                  # a refresh is already running
+        try:
+            with self._lock:                             # computed by the request we waited for?
+                hit = self._status_cache.get(sdir.name)
+            if wait and hit and hit[0] == sig and time.time() - hit[1] < 2:
+                return hit[2]
+            try:
+                data = run_task("status", {"season_dir": str(sdir)})
+            except WorkerError as e:                     # not cached: the next request tries again
+                return {"ok": False, "error": f"状态读取失败: {e}", "errors": [str(e)]}
+            now = time.time()
+            with self._lock:
+                self._status_cache[sdir.name] = (sig, now, data)
+            try:
+                p = self.state_dir / STATUS_SUBDIR / f"{sdir.name}.json"
+                tmp = p.with_name(p.name + ".tmp")
+                tmp.write_text(json.dumps({"sig": sig, "at": now, "data": data}, ensure_ascii=False, default=str),
+                               encoding="utf-8")
+                os.replace(tmp, p)
+            except OSError:
+                pass
+            return data
+        finally:
+            lock.release()
+
+    def _status_from_disk(self, season: str) -> tuple[str, float, dict] | None:
+        try:
+            d = json.loads((self.state_dir / STATUS_SUBDIR / f"{season}.json").read_text(encoding="utf-8"))
+            hit = (str(d["sig"]), float(d["at"]), dict(d["data"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        with self._lock:
+            self._status_cache.setdefault(season, hit)
+        return hit
+
+    def _invalidate_status(self) -> None:
+        with self._lock:
+            self._status_cache.clear()
+        for p in (self.state_dir / STATUS_SUBDIR).glob("*.json"):
+            p.unlink(missing_ok=True)
+
+    def _task_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            return self._task_locks.setdefault(key, threading.Lock())
+
+    def _status_signature(self, sdir: Path) -> str:
+        """Size + mtime of every file the status depends on (also the newest run folder: build adds files there)."""
         lay = C.layout()
+        out_root = sdir / C.OUTPUT_SUBDIR
         paths = [lay.settings, sdir / C.SEASON_FILE, lay.rules / "airport_grades.toml", lay.rules / "fleets.toml",
-                 sdir / "output", lay.vamsys_db, lay.cache / C.CACHE_DB_NAME]
-        paths += list(sdir.glob("*.xls"))
+                 out_root, lay.vamsys_db, lay.cache / C.CACHE_DB_NAME, C.fr24_account_path()]
+        paths += sorted(sdir.glob("*.xls"))
+        try:
+            runs = sorted(n for n in os.listdir(out_root) if RUN_RE.fullmatch(n))
+            if runs:
+                paths.append(out_root / runs[-1])
+        except OSError:
+            pass
         sig = []
         for p in paths:
             try:
                 st = p.stat()
-                sig.append((str(p), st.st_mtime_ns, st.st_size))
+                sig.append([str(p), st.st_mtime_ns, st.st_size])
             except OSError:
-                sig.append((str(p), None))
-        return tuple(sig)
+                sig.append([str(p), None])
+        return json.dumps(sig, ensure_ascii=False)
 
     # ------------------------------------------------------------------ runs
     def _cfg(self, sdir: Path):
@@ -654,7 +737,8 @@ class App:
                 names = os.listdir(p)
                 s = self._summary(p) or {}
                 runs.append({
-                    "name": p.name, "has_decisions": "decisions.json" in names, "has_report": "report.html" in names,
+                    "name": p.name, "has_decisions": C.DECISIONS_GZ in names or C.DECISIONS_JSON in names,
+                    "has_report": "report.json.gz" in names or "report.html" in names,
                     "exported": "summary.json" in names, "files": len(names),
                     "csv": csv_import_order(n for n in names if n.endswith(".csv")),
                     "counts": s.get("counts"), "csv_counts": s.get("csv"), "needs_review": s.get("needs_review"),
@@ -682,65 +766,92 @@ class App:
             pass
         earlier = sorted((x.name for x in (sdir / C.OUTPUT_SUBDIR).iterdir()
                           if x.is_dir() and RUN_RE.fullmatch(x.name) and x.name < run
-                          and (x / "decisions.json").is_file()), reverse=True)
+                          and C.has_decisions(x)), reverse=True)
         return json_response({"season": sdir.name, "name": run, "files": files, "summary": self._summary(rd),
-                              "log_tail": log_tail, "earlier_runs": earlier})
+                              "log_tail": log_tail, "earlier_runs": earlier, "has_decisions": C.has_decisions(rd)})
 
-    def _vamsys_for_labels(self, cfg) -> Any:
-        try:
-            st = cfg.vamsys_db.stat()
-        except OSError:
-            return None
-        key = (str(cfg.vamsys_db), st.st_mtime_ns, cfg.workspace_id)
-        with self._lock:
-            if self._vamsys_cache and self._vamsys_cache[0] == key:
-                return self._vamsys_cache[1]
-        try:
-            from . import vamsys
+    # report: report.json.gz (table rows) + report_detail.json.gz in the run folder, written by `export` or, when
+    # missing / older than the decisions, by a worker child on first view; served as they are (already gzip).
+    def _report_files(self, sdir: Path, run: str) -> Path:
+        from . import export_html as H
 
-            vs = vamsys.load_vamsys(cfg)
-        except Exception:  # noqa: BLE001 - labels are cosmetic; fall back to fleet IDs
-            vs = None
-        with self._lock:
-            self._vamsys_cache = (key, vs)
-        return vs
+        rd = self._run_dir(sdir, run)
+        if not C.has_decisions(rd):
+            raise HTTPError(404, "这次运行没有决策文件（decisions.json.gz）")
+        if not H.report_files_fresh(rd):
+            with self._task_lock(f"report:{sdir.name}/{run}"):
+                if not H.report_files_fresh(rd):
+                    try:
+                        run_task("report", {"season_dir": str(sdir), "run": run})
+                    except WorkerError as e:
+                        if e.type == "ConfigError":
+                            raise HTTPError(422, "配置错误，先在配置页修正", errors=[str(e)]) from None
+                        raise HTTPError(500, f"生成结果数据失败: {e}") from None
+        return rd
+
+    @staticmethod
+    def _gz_file_response(req: Request, path: Path, ctype: str = "application/json; charset=utf-8") -> Response:
+        """A .gz file as the gzip-encoded body (decompressed for clients without gzip); ETag -> 304 when unchanged."""
+        st = path.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        headers = [("ETag", etag), ("Cache-Control", "private, no-cache"), ("Vary", "Accept-Encoding")]
+        if req.header("If-None-Match") == etag:
+            return Response(b"", 304, ctype, headers)
+        if req.accepts_gzip():
+            return Response(path.read_bytes(), 200, ctype, headers + [("Content-Encoding", "gzip")])
+        with gzip.open(path, "rb") as f:
+            return Response(f.read(), 200, ctype, headers)
 
     def h_report(self, req: Request, run: str) -> Response:
-        from . import export_html
+        from . import export_html as H
 
         sdir = self._season_dir(req.query.get("season"))
-        rd = self._run_dir(sdir, run)
-        if not (rd / "decisions.json").is_file():
-            raise HTTPError(404, "这次运行没有 decisions.json")
-        cfg = self._cfg(sdir)
-        prev_q = req.query.get("prev", "auto") or "auto"
-        if prev_q == "auto":
-            pdir = export_html.previous_run(cfg, rd)
-        elif prev_q == "none":
-            pdir = None
-        else:
-            pdir = self._run_dir(sdir, prev_q)
-            if not (pdir / "decisions.json").is_file():
-                raise HTTPError(404, f"运行 {prev_q} 没有 decisions.json")
-        vs = self._vamsys_for_labels(cfg)
+        return self._gz_file_response(req, self._report_files(sdir, run) / H.REPORT_FILE)
 
-        def mt(p: Path | None):
-            try:
-                return (p / "decisions.json").stat().st_mtime_ns if p else None
-            except OSError:
-                return None
-        key = (sdir.name, run, mt(rd), pdir.name if pdir else None, mt(pdir), id(vs))
+    def h_report_detail(self, req: Request, run: str) -> Response:
+        from . import export_html as H
+
+        sdir = self._season_dir(req.query.get("season"))
+        return self._gz_file_response(req, self._report_files(sdir, run) / H.DETAIL_FILE)
+
+    def h_report_html(self, req: Request, run: str) -> Response:
+        """The single-file offline report, streamed from the report files (nothing extra stored)."""
+        from . import export_html as H
+
+        sdir = self._season_dir(req.query.get("season"))
+        rd = self._report_files(sdir, run)
+        title = f"vCCA 重算报告 {sdir.name} {run} UTC"
+        return Response(H.iter_report_html(rd, title), 200, "text/html; charset=utf-8",
+                        [("Content-Disposition", content_disposition(f"{sdir.name}_{run}_report.html"))])
+
+    def h_diff(self, req: Request, run: str) -> Response:
+        """``{"diff": payload.diff}`` of ``run`` against ``prev`` (a run name, or ``none``)."""
+        sdir = self._season_dir(req.query.get("season"))
+        rd = self._run_dir(sdir, run)
+        prev = req.query.get("prev", "")
+        if prev == "none":
+            return json_response({"diff": None})
+        pdir = self._run_dir(sdir, prev)
+        dec, pdec = C.decisions_file(rd), C.decisions_file(pdir)
+        if dec is None:
+            raise HTTPError(404, "这次运行没有决策文件")
+        if pdec is None:
+            raise HTTPError(404, f"运行 {prev} 没有决策文件")
+        key = (sdir.name, run, dec.stat().st_mtime_ns, prev, pdec.stat().st_mtime_ns)
         with self._lock:
-            blob = self._report_cache.get(key)
+            blob = self._diff_cache.get(key)
         if blob is None:
-            payload = export_html.payload_for_run(cfg, rd, prev=pdir, vamsys=vs)
-            payload["run"] = run
-            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
-            blob = gzip.compress(raw, 5)
+            with self._task_lock(f"diff:{sdir.name}/{run}/{prev}"):
+                try:
+                    diff = run_task("diff", {"season_dir": str(sdir), "run": run, "prev": prev})
+                except WorkerError as e:
+                    raise HTTPError(500, f"对比失败: {e}") from None
+            raw = json.dumps({"diff": diff}, ensure_ascii=False, separators=(",", ":"), default=str)
+            blob = gzip.compress(raw.encode("utf-8"), 6)
             with self._lock:
-                if len(self._report_cache) >= 4:
-                    self._report_cache.pop(next(iter(self._report_cache)))
-                self._report_cache[key] = blob
+                while len(self._diff_cache) >= DIFF_CACHE_KEPT:
+                    self._diff_cache.pop(next(iter(self._diff_cache)))
+                self._diff_cache[key] = blob
         if req.accepts_gzip():
             return Response(blob, 200, "application/json; charset=utf-8",
                             [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")])
@@ -796,8 +907,7 @@ class App:
         except ValueError as e:
             raise HTTPError(400, str(e)) from None
         if job["cmd"] in ("build", "export", "run", "fetch"):
-            with self._lock:
-                self._status_cache.clear()
+            self._invalidate_status()
         return json_response({"job": job}, 201)
 
     def h_job(self, req: Request, jid: str) -> Response:
@@ -963,8 +1073,7 @@ class App:
                     else:
                         path.unlink(missing_ok=True)
                 return 422, {"ok": False, "stage": "config", "errors": [f"保存后校验失败，已还原: {e}"]}
-            with self._lock:
-                self._status_cache.clear()
+            self._invalidate_status()
             res.update(saved=True, backups=backups,
                        mtimes={k: paths[k][0].stat().st_mtime_ns for k in items})
             return 200, res
@@ -1006,8 +1115,7 @@ class App:
                 del pw, old_pw
             from .fr24_client import SESSION_CACHE_FILE
             (C.state_dir() / SESSION_CACHE_FILE).unlink(missing_ok=True)
-            with self._lock:
-                self._status_cache.clear()
+            self._invalidate_status()
         return json_response(self._fr24_account_info())
 
     def h_config_form(self, req: Request) -> Response:
@@ -1236,52 +1344,19 @@ class App:
                 raise
             slim = tmp.with_name(tmp.name.replace(".upload-", ".slim-"))
             try:
-                from . import vamsys
-
-                dropped = vamsys.slim_copy(tmp, slim)
-                info = self._check_vamsys(slim, site)
-                info["dropped_tables"] = dropped
-            except Exception as e:  # noqa: BLE001
+                info = run_task("vamsys_check", {"src": str(tmp), "dst": str(slim), "site": site})
+            except WorkerError as e:
                 slim.unlink(missing_ok=True)
                 raise HTTPError(400, f"无法读取上传的数据库: {e}") from None
             finally:
                 tmp.unlink(missing_ok=True)
                 self._drop_side_files(tmp)
             backup = self._install(slim, target, VAMSYS_BACKUPS_KEPT)
-            with self._lock:
-                self._status_cache.clear()
-                self._vamsys_cache = None
+            self._invalidate_status()
         nxt = ("数据已更新，建议运行 build（或 run）重新计算" if not info["needs_selection"]
                else "数据已更新。请在下面选择工作区并保存，然后运行 build")
         return json_response({"ok": True, "path": str(target), "backup": backup.name if backup else None,
                               "size": target.stat().st_size, **info, "next": nxt})
-
-    @staticmethod
-    def _check_vamsys(path: Path, site: dict[str, Any]) -> dict:
-        """Every workspace of the (slim) DB must load with vamsys.load_vamsys; returns the list + preselection."""
-        from . import vamsys
-
-        wss = vamsys.list_workspaces(path, site["collection"])
-        if not wss:
-            raise ValueError("数据库里没有工作区")
-        for w in wss:
-            try:
-                vs = vamsys.load_vamsys(db_path=path, workspace_id=w["id"], collection=site["collection"],
-                                        target_ops=site["ops"])
-                c = vs.counts()
-                w.update(ok=True, airports=c["airports"], commercial_routes=c["commercial_routes"])
-            except Exception as e:  # noqa: BLE001
-                w.update(ok=False, error=f"{type(e).__name__}: {e}")
-        if not any(w["ok"] for w in wss):
-            raise ValueError("没有可读取的工作区: " + "; ".join(f"{w['name']}: {w['error']}" for w in wss))
-        sel = vamsys.pick_workspace([w for w in wss if w["ok"]], site["workspace_id"])
-        info: dict[str, Any] = {"workspaces": wss, "selected": sel, "configured": site["workspace_id"] or None,
-                                "needs_selection": sel is None or sel != site["workspace_id"]}
-        cur = next((w for w in wss if w["id"] == sel), None)
-        if cur:
-            info.update(workspace_name=cur["name"], revision=cur["revision"],
-                        storage_revision=cur["storage_revision"], routes=cur["routes"])
-        return info
 
     def h_vamsys_workspace(self, req: Request) -> Response:
         """Write the chosen workspace to settings.toml [vamsys] workspace_id (validated save path, with history)."""
@@ -1344,8 +1419,7 @@ class App:
                 except sqlite3.Error:
                     pass
             backup = self._install(tmp, target, CACHE_BACKUPS_KEPT)
-            with self._lock:
-                self._status_cache.clear()
+            self._invalidate_status()
         return json_response({"ok": True, "path": str(target), "backup": backup.name if backup else None, **info,
                               "next": "FR24 缓存已替换，建议运行 build 重新计算"})
 
@@ -1365,8 +1439,8 @@ class App:
                     e.message = "不是 Excel 97-2003 (.xls) 文件"
                 raise
             try:
-                info = self._check_plan(tmp, sdir)
-            except Exception as e:  # noqa: BLE001
+                info = run_task("check_plan", {"path": str(tmp), "season_dir": str(sdir)})
+            except WorkerError as e:
                 tmp.unlink(missing_ok=True)
                 raise HTTPError(400, f"无法解析计划文件: {e}") from None
             dest = sdir / name
@@ -1380,28 +1454,9 @@ class App:
             res: dict[str, Any] = {"ok": True, "name": name, "backup": backup.name if backup else None, **info}
             if add:
                 res["config"] = self._add_plan_file(sdir, name)
-            with self._lock:
-                self._status_cache.clear()
+            self._invalidate_status()
         res["next"] = "计划已更新，建议运行 build（或 run）重新计算"
         return json_response(res)
-
-    def _check_plan(self, path: Path, sdir: Path) -> dict:
-        from . import caac
-
-        rows, sheets = 0, set()
-        for sname, _, _ in caac.iter_plan_rows(path):
-            rows += 1
-            sheets.add(sname)
-        if not rows:
-            raise ValueError("没有数据行")
-        info: dict[str, Any] = {"rows": rows, "sheets": sorted(sheets)}
-        try:
-            cfg = C.load_config(sdir, strict=False, derive_dates=False)
-            fd23, fd24 = caac.fd23_fd24_modes([path], cfg.target_ops)
-            info.update(fd23=fd23, fd24=fd24)
-        except C.ConfigError:
-            pass
-        return info
 
     @staticmethod
     def _set_toml_value(text: str, table: str, key: str, rendered: str, *, create: bool = True) -> str | None:

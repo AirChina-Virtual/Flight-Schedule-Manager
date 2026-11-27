@@ -1,6 +1,11 @@
 """CAAC plan parsing: counts (equal to the former rebuild_vamsys_plan.py results) and grouping."""
 
+import os
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from tests import _support as S
 from vcca import caac
@@ -71,3 +76,37 @@ class CaacGroupsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanCacheTest(unittest.TestCase):
+    """read_plan_tables caches the parsed .xls in $VCCA_HOME/cache/plan, keyed by the file content."""
+
+    def test_cache_hit_equals_parse_and_follows_content(self):
+        src = S.cfg().plan_files[0]
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"VCCA_HOME": t, "VCCA_PLAN_CACHE": "1"}):
+            cdir = Path(t) / "cache" / caac.PLAN_CACHE_SUBDIR
+            up = Path(t) / ".upload-1.tmp"                     # the upload check parses the temporary file ...
+            shutil.copy2(src, up)
+            parsed = list(caac.iter_plan_rows(up))
+            files = list(cdir.glob("*.json.gz"))
+            self.assertEqual(len(files), 1)
+            xls = Path(t) / src.name                           # ... and the file under its final name reuses it
+            os.replace(up, xls)
+            with mock.patch.object(caac, "read_biff8_sheets", side_effect=AssertionError("re-parsed")):
+                self.assertEqual(list(caac.iter_plan_rows(xls)), parsed)
+            with open(xls, "ab") as f:                         # other content -> parsed again, its own entry
+                f.write(bytes(512))
+            with mock.patch.object(caac, "read_biff8_sheets", wraps=caac.read_biff8_sheets) as rb:
+                self.assertEqual(list(caac.iter_plan_rows(xls)), parsed)
+            self.assertEqual((rb.call_count, len(list(cdir.glob("*.json.gz")))), (1, 2))
+            files[0].write_bytes(b"garbage")                   # broken cache -> parsed again
+            shutil.copy2(src, xls)
+            self.assertEqual(list(caac.iter_plan_rows(xls)), parsed)
+            with mock.patch.object(caac, "PLAN_CACHE_KEPT", 1):  # only the newest-used entries are kept
+                caac._prune_plan_cache(cdir)
+            self.assertEqual([f.name for f in cdir.glob("*.json.gz")], [files[0].name])
+
+    def test_disabled(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"VCCA_HOME": t, "VCCA_PLAN_CACHE": "0"}):
+            list(caac.iter_plan_rows(S.cfg().plan_files[0]))
+            self.assertFalse((Path(t) / "cache").exists())

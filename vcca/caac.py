@@ -11,13 +11,15 @@ Row layout (CAAC 三字码 files, airport codes are actually ICAO):
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Sequence
 
 from .biff8 import read_biff8_sheets
-from .models import PlanData, PlanGroup, PlanLeg, PlanSlot, RotationGap, RouteKey
+from .models import PlanData, PlanGroup, PlanLeg, PlanSlot, RotationGap, RouteKey, read_json_any, write_json_gz
 from .util_time import fd3_to_days, fmt_hm, local_to_utc, parse_hhmm, shift_days
 
 if TYPE_CHECKING:
@@ -28,16 +30,75 @@ def _s(d: dict, k: str) -> str:
     return str(d.get(k) or "").strip()
 
 
-def iter_plan_rows(path: Path) -> Iterable[tuple[str, int, dict]]:
-    """Yield (sheet_name, row_no, {header: value}) for every non-empty data row (row_no: header row = 1)."""
-    sheets = read_biff8_sheets(path)
-    for sname, tbl in sheets.items():
+#: bump when the cached table format changes (old cache files are then ignored and rewritten)
+PLAN_CACHE_VERSION = 2
+PLAN_CACHE_SUBDIR = "plan"
+PLAN_CACHE_KEPT = 10            # newest-used cache files kept (3 plan files per season + uploads)
+
+
+def _plan_cache_dir() -> Path | None:
+    """``$VCCA_HOME/cache/plan``; None when disabled (``VCCA_PLAN_CACHE=0``)."""
+    if os.environ.get("VCCA_PLAN_CACHE", "1") == "0":
+        return None
+    from .config import layout
+
+    return layout().cache / PLAN_CACHE_SUBDIR
+
+
+def _prune_plan_cache(d: Path) -> None:
+    files = sorted(d.glob("*.json.gz"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for f in files[PLAN_CACHE_KEPT:]:
+        f.unlink(missing_ok=True)
+
+
+def read_plan_tables(path: Path) -> list[tuple[str, list, list[tuple[int, list]]]]:
+    """[(sheet_name, header, [(row_no, cells), ...])] of every non-empty data row (row_no: header row = 1).
+
+    Parsing a CAAC .xls in pure Python takes seconds and ~150 MB for the national file, so the result is cached as
+    compact JSON (~1/10 of the .xls) in ``$VCCA_HOME/cache/plan/<sha1 of the file content>.json.gz``. Keyed by
+    content, not path: the upload check parses the temporary upload file, and the same cache then serves the file
+    under its final name. Only the newest-used ``PLAN_CACHE_KEPT`` files are kept. A missing or unwritable cache
+    directory only costs the speed-up."""
+    path = Path(path)
+    data = path.read_bytes()
+    digest = hashlib.sha1(data).hexdigest()
+    key = {"v": PLAN_CACHE_VERSION, "sha1": digest, "size": len(data)}
+    cdir = _plan_cache_dir()
+    cache = cdir / f"{digest[:24]}.json.gz" if cdir is not None else None
+    if cache is not None and cache.is_file():
+        try:
+            d = read_json_any(cache)
+            if d.get("key") == key:
+                try:
+                    os.utime(cache)                         # mark as recently used (pruning keeps the newest)
+                except OSError:
+                    pass
+                return [(s, hdr, [(r_i, row) for r_i, row in rows]) for s, hdr, rows in d["sheets"]]
+        except (OSError, ValueError, EOFError, KeyError, TypeError):
+            pass
+    tables = []
+    for sname, tbl in read_biff8_sheets(path, data=data).items():
         if not tbl:
             continue
-        hdr = tbl[0]
-        for r_i, row in enumerate(tbl[1:], 2):
-            if not row or not row[0]:
-                continue
+        rows = [(r_i, row) for r_i, row in enumerate(tbl[1:], 2) if row and row[0]]
+        tables.append((sname, tbl[0], rows))
+    del data
+    if cache is not None:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")
+            write_json_gz(tmp, {"key": key, "sheets": tables})
+            os.replace(tmp, cache)
+            _prune_plan_cache(cache.parent)
+        except (OSError, ValueError, TypeError):
+            pass
+    return tables
+
+
+def iter_plan_rows(path: Path) -> Iterable[tuple[str, int, dict]]:
+    """Yield (sheet_name, row_no, {header: value}) for every non-empty data row (row_no: header row = 1)."""
+    for sname, hdr, rows in read_plan_tables(path):
+        for r_i, row in rows:
             yield sname, r_i, {hdr[i]: (row[i] if i < len(row) else "") for i in range(len(hdr))}
 
 

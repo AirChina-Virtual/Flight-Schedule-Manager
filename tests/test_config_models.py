@@ -1,6 +1,7 @@
 """Config loading/validation and models JSON round-trip."""
 
 import datetime as dt
+import gzip
 import json
 import os
 import shutil
@@ -247,6 +248,13 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(d2.category, DecisionCategory.UPDATE)
         self.assertEqual(d2.review_flags, ["WEEKDAY_DROPPED"])
         self.assertEqual(d2.to_dict(), {**d.to_dict(), "details": {"weekday_acts": {"0": 5}}})
+        # build writes compact gzip; it reads back identically, also given the run folder
+        pg = dump_decisions(tmp / "decisions.json.gz", meta, [d])
+        self.assertEqual(gzip.decompress(pg.read_bytes())[:1], b"{")
+        self.assertLess(pg.stat().st_size, p.stat().st_size)
+        (p).unlink()
+        meta3, (d3,) = load_decisions(tmp)
+        self.assertEqual((meta3, d3.to_dict()), (meta2, d2.to_dict()))
 
 
 if __name__ == "__main__":

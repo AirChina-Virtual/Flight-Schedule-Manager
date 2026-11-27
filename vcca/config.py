@@ -137,6 +137,22 @@ def fr24_cache_dir() -> Path:
 FLIGHTRADARAPI_DIR = WORK_DIR / "FlightRadarAPI" / "python"
 SEASON_FILE = "season.toml"
 OUTPUT_SUBDIR = "output"
+#: decisions of one run: compact gzip (written since 2026-11-27), or the older indented plain JSON (still read)
+DECISIONS_GZ = "decisions.json.gz"
+DECISIONS_JSON = "decisions.json"
+
+
+def decisions_file(run_dir: str | Path) -> Path | None:
+    """The decisions file of a run folder (``decisions.json.gz`` preferred, else legacy ``decisions.json``)."""
+    for name in (DECISIONS_GZ, DECISIONS_JSON):
+        p = Path(run_dir) / name
+        if p.is_file():
+            return p
+    return None
+
+
+def has_decisions(run_dir: str | Path) -> bool:
+    return decisions_file(run_dir) is not None
 RUN_DIR_FORMAT = "%Y-%m-%d_%H%M"
 EFFECTIVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -450,11 +466,11 @@ class Config:
                       if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{4}", p.name))
 
     def latest_run(self, with_decisions: bool = True) -> Path | None:
-        runs = [r for r in self.list_runs() if not with_decisions or (r / "decisions.json").is_file()]
+        runs = [r for r in self.list_runs() if not with_decisions or has_decisions(r)]
         return runs[-1] if runs else None
 
     def resolve_run(self, name: str | None) -> Path | None:
-        """--run argument (folder name or path) -> run dir; None -> latest with decisions.json."""
+        """--run argument (folder name or path) -> run dir; None -> latest with decisions."""
         if not name:
             return self.latest_run()
         p = Path(name)

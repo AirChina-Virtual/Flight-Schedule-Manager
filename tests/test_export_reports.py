@@ -1,6 +1,7 @@
 """export_xlsx sheets / row counts, export_html generation + diff_runs, report_summary."""
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -15,7 +16,7 @@ sys.path.insert(0, str(S.WORK_DIR / "tests" / "fixtures" / "export"))
 import export_world as W  # noqa: E402
 
 from vcca import export_html as H, export_xlsx as X, report_summary as RS  # noqa: E402
-from vcca.models import dump_decisions  # noqa: E402
+from vcca.models import dump_decisions, read_json_any  # noqa: E402
 
 
 class TestXlsx(unittest.TestCase):
@@ -99,21 +100,51 @@ class TestHtml(unittest.TestCase):
             ds[0].details["name"] = "</script><b>x</b>"   # must stay inert inside the JSON blob
             p = H.export_html(Path(tmp) / "run", meta, ds, S.cfg(), previous_run_dir=prev_dir, vamsys=vs)
             html = p.read_text(encoding="utf-8")
-        self.assertEqual(html.count("</script>"), 2)
+        self.assertEqual(html.count("</script>"), 3)
         self.assertNotRegex(html, r"""(?:src|href)\s*=\s*["']?(?:https?:)?//""")   # no external resources
         self.assertIn("prefers-color-scheme:dark", html)
         blob = re.search(r'<script type="application/json" id="data">(.*?)</script>', html, re.S).group(1)
         data = json.loads(blob)
+        det = json.loads(re.search(r'<script type="application/json" id="detail">(.*?)</script>', html, re.S).group(1))
         self.assertEqual(len(data["rows"]), len(ds))
+        self.assertEqual(len(det), len(ds))
+        self.assertNotIn("detail", data)
         self.assertEqual(data["diff"]["prev_run"], "2026-11-26_0100")
         self.assertEqual(len(data["diff"]["added"]), 1)
-        self.assertEqual(data["rows"][0]["det"]["name"], "</script><b>x</b>")
+        self.assertEqual(det[0]["det"]["name"], "</script><b>x</b>")
         self.assertTrue(any(c["code"] == "UPDATE" and c["n"] == 5 for c in data["cats"]))
         self.assertEqual(data["cal_range"]["start"], meta.season_start)
         self.assertEqual(data["cal_range"]["tol"], S.cfg().thresholds.plan_attach[0])
-        self.assertIn("cal", data["rows"][0]["ev"])
+        self.assertIn("cal", det[0]["ev"])
+        self.assertFalse({"ev", "tgt", "cur", "plan", "det"} & set(data["rows"][0]))   # table rows stay small
         self.assertIn("function calendar(r)", html)
         self.assertIn("function slotTable(r)", html)
+
+    def test_report_files_and_streamed_html(self):
+        meta, ds, vs = W.world()
+        payload = H.build_payload(meta, ds, S.cfg(), vamsys=vs)
+        rows, det = payload["rows"], payload["detail"]
+        # table rows carry the VAMSYS weekdays ("cd") exactly when the days change (the table's old -> new view)
+        days_changed = [r["i"] for r in rows if any(c["f"] == "days" for c in r["ch"])]
+        self.assertTrue(days_changed)
+        self.assertEqual([r["i"] for r in rows if "cd" in r], days_changed)
+        self.assertTrue(all(rows[i]["cd"] == det[i]["cur"]["days"] for i in days_changed))
+        with tempfile.TemporaryDirectory() as tmp:
+            rd = Path(tmp)
+            self.assertFalse(H.report_files_fresh(rd))                  # no decisions
+            dump_decisions(rd / "decisions.json.gz", meta, ds)
+            self.assertFalse(H.report_files_fresh(rd))
+            H.write_report_files(rd, payload)
+            self.assertTrue(H.report_files_fresh(rd))
+            main = read_json_any(rd / H.REPORT_FILE)
+            self.assertEqual(main, json.loads(json.dumps({k: v for k, v in payload.items() if k != "detail"},
+                                                         default=str)))
+            self.assertEqual(len(read_json_any(rd / H.DETAIL_FILE)), len(ds))
+            html = b"".join(H.iter_report_html(rd, "t<1>")).decode("utf-8")
+            self.assertIn("<title>t&lt;1&gt;</title>", html)
+            self.assertEqual(html.count("</script>"), 3)
+            os.utime(rd / H.REPORT_FILE, ns=(0, 0))                     # older than the decisions -> stale
+            self.assertFalse(H.report_files_fresh(rd))
 
     def test_without_previous(self):
         meta, ds, _ = W.world()

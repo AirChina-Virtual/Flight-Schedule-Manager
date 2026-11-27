@@ -122,7 +122,7 @@ def collect_status(season: str | Path | None = None) -> dict[str, Any]:
     runs = cfg.list_runs()
     out["runs"] = {"count": len(runs), "output_root": str(cfg.output_root),
                    "latest": runs[-1].name if runs else None,
-                   "latest_has_decisions": bool(runs) and (runs[-1] / "decisions.json").is_file(),
+                   "latest_has_decisions": bool(runs) and C.has_decisions(runs[-1]),
                    "latest_with_decisions": (cfg.latest_run().name if cfg.latest_run() else None)}
     return out
 

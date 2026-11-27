@@ -63,6 +63,18 @@ class UpsertTest(_TmpStore):
         self.st.upsert_rows([r, dict(r)], source="s", seen_at=1)
         self.assertEqual([x["id"] for x in self.st.iter_rows()], [sid])
 
+    def test_iter_rows_matches_row_conversion_and_shares_values(self):
+        self.st.upsert_rows([_row("a1", registration="B-1", status_live=True, aircraft_code="A321"),
+                             _row("a2", registration="B-1", sched_dep=1793086400)], source="flight:CA1109", seen_at=7)
+        rows = list(self.st.iter_rows())
+        ref = [FS._db_row_to_dict(r) for r in self.st.conn.execute("SELECT * FROM flight_rows ORDER BY fr24_id")]
+        self.assertEqual(rows, ref)
+        self.assertEqual([list(r) for r in rows], [list(r) for r in ref])                  # same key order
+        self.assertIs(rows[0]["status_live"], True)
+        self.assertIsNone(rows[1]["status_live"])
+        for k in ("registration", "callsign", "origin_icao", "source", "first_seen"):     # one object per value
+            self.assertIs(rows[0][k], rows[1][k], k)
+
     def test_filters(self):
         self.st.upsert_rows([_row("a1", registration="B-1"), _row("a2", callsign="CAO1109", registration="B-2",
                                                                  sched_dep=10, real_dep=None)], source="s", seen_at=1)

@@ -5,6 +5,7 @@ settings.toml, seasons/, vamsys/, rules/ (a copy of the shipped rules), cache/, 
 """
 
 import ast
+import contextlib
 import dataclasses
 import gzip
 import io
@@ -26,7 +27,7 @@ sys.path.insert(0, str(S.WORK_DIR / "tests" / "fixtures" / "export"))
 import export_world as W  # noqa: E402
 
 from vcca import config as C, export_html as H, webapp  # noqa: E402
-from vcca.models import dump_decisions  # noqa: E402
+from vcca.models import dump_decisions, load_decisions  # noqa: E402
 
 SEASON = "2099-1"
 RUN, PREV = "2099-01-02_0300", "2099-01-01_0300"
@@ -245,6 +246,11 @@ class TestReadApis(WebTestCase):
         self.assertEqual(d["vamsys"]["revision"], 7)
         self.assertEqual(d["cache"]["dir"], str(self.cache))
         self.assertEqual(d["runs"]["count"], 2)
+        saved = self.state / "status" / f"{SEASON}.json"        # computed by a worker child, kept on disk
+        self.assertTrue(saved.is_file())
+        app2 = webapp.App(self.state, job_manager=self.app.jobs)  # a restarted server reuses it (no recompute)
+        with mock.patch.object(webapp, "run_task", side_effect=AssertionError("recomputed")):
+            self.assertEqual(app2._status_data(self.sdir)["config"]["season_label"], "测试航季")
         self.assertEqual(self.authed("GET", "/api/status", query="season=nope")[0], 404)
         self.assertEqual(self.authed("GET", "/api/status", query="season=..%2F..")[0], 400)
 
@@ -260,16 +266,43 @@ class TestReadApis(WebTestCase):
 
     def test_report_payload(self):
         st, d = self.authed("GET", f"/api/runs/{RUN}/report", query=f"season={SEASON}")
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 200, d)
         meta, ds, _ = W.world()
         self.assertEqual(len(d["rows"]), len(ds))
         self.assertEqual(d["diff"]["prev_run"], PREV)
         self.assertEqual([e["callsign"] for e in d["diff"]["added"]], ["CCA2002"])
-        st, d2 = self.authed("GET", f"/api/runs/{RUN}/report", query=f"season={SEASON}&prev=none")
-        self.assertIsNone(d2["diff"])
-        st, d3 = self.authed("GET", f"/api/runs/{PREV}/report", query=f"season={SEASON}&prev={RUN}")
+        self.assertNotIn("detail", d)
+        self.assertFalse({"ev", "tgt"} & set(d["rows"][0]))
+        rd = self.sdir / "output" / RUN                 # written once by the worker, then served as files
+        self.assertTrue((rd / "report.json.gz").is_file() and (rd / "report_detail.json.gz").is_file())
+        st, det = self.authed("GET", f"/api/runs/{RUN}/report/detail", query=f"season={SEASON}")
+        self.assertEqual((st, len(det)), (200, len(ds)))
+        self.assertIn("cal", det[0]["ev"])
+        st, d2 = self.authed("GET", f"/api/runs/{RUN}/diff", query=f"season={SEASON}&prev=none")
+        self.assertEqual((st, d2["diff"]), (200, None))
+        st, d3 = self.authed("GET", f"/api/runs/{PREV}/diff", query=f"season={SEASON}&prev={RUN}")
         self.assertEqual(d3["diff"]["prev_run"], RUN)
-        self.assertEqual(self.authed("GET", f"/api/runs/{RUN}/report", query=f"season={SEASON}&prev=x")[0], 404)
+        self.assertEqual(self.authed("GET", f"/api/runs/{RUN}/diff", query=f"season={SEASON}&prev=x")[0], 404)
+        self.assertEqual(self.authed("GET", f"/api/runs/2099-12-31_0000/report", query=f"season={SEASON}")[0], 404)
+
+    def test_report_etag_gzip_and_html(self):
+        cookie, _ = self.login()
+        q = f"season={SEASON}"
+        st, hd, raw = self.call("GET", f"/api/runs/{RUN}/report", query=q, cookie=cookie,
+                                headers={"Accept-Encoding": "gzip"})
+        self.assertEqual((st, hd["content-encoding"]), (200, ["gzip"]))
+        etag = hd["etag"][0]
+        st, hd, b = self.call("GET", f"/api/runs/{RUN}/report", query=q, cookie=cookie,
+                              headers={"If-None-Match": etag})
+        self.assertEqual((st, b), (304, b""))
+        st, hd, b = self.call("GET", f"/api/runs/{RUN}/report.html", query=q, cookie=cookie)
+        self.assertEqual(st, 200)
+        self.assertIn("attachment;", hd["content-disposition"][0])
+        html = b.decode("utf-8")
+        self.assertEqual(html.count("</script>"), 3)
+        self.assertIn("VccaReport.mount(", html)
+        self.assertEqual(len(json.loads(re.search(r'id="data">(.*?)</script>', html, re.S).group(1))["rows"]),
+                         len(W.world()[1]))
 
     def test_download_and_zip(self):
         cookie, _ = self.login()
@@ -809,6 +842,34 @@ class TestPortability(unittest.TestCase):
                         next((k.value.value for k in n.keywords if k.arg == "mode"), "r")
                     if "b" not in str(mode):
                         self.assertIn("encoding", kws, f"{p.name}:{n.lineno} open() text mode without encoding")
+
+
+class TestCompactRuns(WebTestCase):
+    def test_compact_runs(self):
+        import argparse
+
+        import vcca_plan
+
+        rd = self.sdir / "output" / RUN
+        (rd / "report.html").write_text("<html>old</html>", encoding="utf-8")
+        before = load_decisions(rd / "decisions.json")
+        args = argparse.Namespace(season=None, write=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(vcca_plan.cmd_compact_runs(args), 0)
+        self.assertIn("加 --write", out.getvalue())
+        self.assertTrue((rd / "decisions.json").is_file())          # preview changes nothing
+        args.write = True
+        with contextlib.redirect_stdout(io.StringIO()):
+            vcca_plan.cmd_compact_runs(args)
+        self.assertFalse((rd / "decisions.json").is_file() or (rd / "report.html").is_file())
+        after = load_decisions(rd)
+        self.assertEqual((after[0], [d.to_dict() for d in after[1]]), (before[0], [d.to_dict() for d in before[1]]))
+        self.assertTrue(H.report_files_fresh(rd))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            vcca_plan.cmd_compact_runs(args)
+        self.assertIn("没有需要压缩", out.getvalue())
+        st, d = self.authed("GET", f"/api/runs/{RUN}/report", query=f"season={SEASON}")
+        self.assertEqual((st, d["diff"]["prev_run"]), (200, PREV))
 
 
 class TestRendererShared(unittest.TestCase):

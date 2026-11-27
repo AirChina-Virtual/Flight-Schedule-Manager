@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as _dt
+import gzip
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -807,10 +808,11 @@ class RunMeta:
 
 
 # =====================================================================================================================
-# decisions.json I/O
+# decisions I/O (decisions.json.gz; legacy decisions.json is still read)
 # =====================================================================================================================
 def dump_decisions(path: str | Path, meta: RunMeta, decisions: Iterable[Decision]) -> Path:
-    """Write decisions.json: ``{"schema_version": 1, "meta": {...}, "decisions": [...]}`` (UTF-8, indent 1)."""
+    """Write ``{"schema_version": 1, "meta": {...}, "decisions": [...]}``. A ``.gz`` path (``decisions.json.gz``, what
+    build writes) gets compact JSON in gzip (~1/17 of the indented text); a plain ``.json`` path the indented text."""
     path = Path(path)
     payload = {
         "schema_version": DECISIONS_SCHEMA_VERSION,
@@ -819,13 +821,41 @@ def dump_decisions(path: str | Path, meta: RunMeta, decisions: Iterable[Decision
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    if path.suffix == ".gz":
+        write_json_gz(tmp, payload)
+    else:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
     return path
 
 
+def write_json_gz(path: str | Path, obj: Any = None, *, text: str | None = None) -> None:
+    """Compact UTF-8 JSON of ``obj`` (or the given JSON ``text``) gzip-compressed into ``path`` (gzip mtime 0)."""
+    data = (text if text is not None else json.dumps(obj, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")
+    with open(path, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as f:
+        f.write(data)
+
+
+def read_json_any(path: str | Path) -> Any:
+    """JSON from a plain or a gzip-compressed file (detected by the gzip magic bytes, not the name)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
 def load_decisions(path: str | Path) -> tuple[RunMeta, list[Decision]]:
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    """Read ``decisions.json.gz`` or a legacy ``decisions.json``; a run folder reads its decisions file."""
+    path = Path(path)
+    if path.is_dir():
+        from .config import decisions_file
+
+        found = decisions_file(path)
+        if found is None:
+            raise FileNotFoundError(f"{path}: no decisions.json(.gz)")
+        path = found
+    payload = read_json_any(path)
     ver = payload.get("schema_version")
     if ver != DECISIONS_SCHEMA_VERSION:
         raise ValueError(f"{path}: unsupported decisions schema_version {ver!r} (expected {DECISIONS_SCHEMA_VERSION})")

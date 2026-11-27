@@ -301,6 +301,14 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
     seen_keys: set[tuple] = set()
     obs: list[Obs] = []
     raw_status: list[str] = []
+    sv = {}.setdefault                                  # shared string values of the Obs fields
+
+    def _sv(v: Any) -> str:
+        s = _u(v)
+        return sv(s, s)
+
+    def _sv_raw(s: str) -> str:
+        return sv(s, s)
     for r in rows:
         src = str(r.get("source") or "")
         kind = source_kind(src)
@@ -351,15 +359,15 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
             continue
         seen_keys.add(dk)
         is_act = True if kind == "live" else is_actual_row(r)
-        obs.append(Obs(
-            fr24_id=fid, op=op, op_source=op_src, callsign=cs, number=num, reg=_u(r.get("registration")),
-            orig=orig, dest=dest, ac=_u(r.get("aircraft_code")),
+        obs.append(Obs(      # repeated strings share one object (upper()/strip() return new copies; ~200k obs)
+            fr24_id=fid, op=sv(op, op), op_source=sv(op_src, op_src), callsign=sv(cs, cs), number=sv(num, num),
+            reg=_sv(r.get("registration")), orig=sv(orig, orig), dest=sv(dest, dest), ac=_sv(r.get("aircraft_code")),
             sched_dep=_int(r.get("sched_dep")), sched_arr=_int(r.get("sched_arr")),
             real_dep=_int(r.get("real_dep")), real_arr=_int(r.get("real_arr")),
-            is_actual=is_act, ev_ts=ev_ts, source=src or "row",
+            is_actual=is_act, ev_ts=ev_ts, source=_sv_raw(src or "row"),
             window="season" if ev_ts >= season_start else "pre",
         ))
-        raw_status.append(str(r.get("status_generic") or "").lower())
+        raw_status.append(_sv_raw(str(r.get("status_generic") or "").lower()))
         if kind == "reg" and cs:
             fetched_c.add(cs)
 

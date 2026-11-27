@@ -30,6 +30,7 @@ TEST_HOME = os.environ.get("VCCA_TEST_HOME", "").strip()
 FULL_DATA = bool(TEST_HOME)
 HOME = Path(TEST_HOME).resolve() if FULL_DATA else FIXTURE_HOME
 os.environ["VCCA_HOME"] = str(HOME)           # never the caller's $VCCA_HOME implicitly
+os.environ["VCCA_PLAN_CACHE"] = "0"           # tests only read the data home: no cache/plan files written there
 
 SEASON = os.environ.get("VCCA_TEST_SEASON", "2026-27-1")
 RULES_TEMPLATE = WORK_DIR / "rules"        # rules shipped with the code (copied to $VCCA_HOME/rules on deploy)

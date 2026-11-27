@@ -102,8 +102,8 @@ function showLogin(){
 var CMDS=[
  {cmd:"status",name:"状态检查",desc:"配置、计划文件、VAMSYS、账号、缓存新鲜度",opts:[]},
  {cmd:"fetch",name:"增量抓取 FR24",desc:"按 P0/P1/P2 有效期抓取（访问 FR24）",net:true,opts:[["dry_run","bool","只预览（不发请求）"],["deep","bool","全机队注册号扫描 (--deep)"],["search","bool","刷新搜索索引 (--search)"],["flights","list","只抓这些班号，如 CA1234,CA5678"],["regs","list","只抓这些注册号，如 B-2091"],["boards","list","机场看板 ICAO，如 ZBAA"]]},
- {cmd:"build",name:"计算决策",desc:"→ output/<时间>/decisions.json",opts:[]},
- {cmd:"export",name:"导出",desc:"decisions.json → xlsx / CSV / report.html / summary",opts:[["run","run","运行目录（留空 = 最新）"]]},
+ {cmd:"build",name:"计算决策",desc:"→ output/<时间>/decisions.json.gz",opts:[]},
+ {cmd:"export",name:"导出",desc:"决策 → xlsx / CSV / 结果页数据 / summary",opts:[["run","run","运行目录（留空 = 最新）"]]},
  {cmd:"run",name:"全流程",desc:"fetch + build + export（访问 FR24）",net:true,opts:[["deep","bool","全机队扫描 (--deep)"]]},
  {cmd:"test",name:"运行测试",desc:"规则与格式测试",opts:[["verbose","bool","详细输出 (-v)"]]}
 ];
@@ -129,7 +129,7 @@ function pageOverview(P,arg,tok){
   h.push(tile("VAMSYS",v.ok?"revision "+esc(v.revision):(v.exists?"读取失败":"不存在"),v.ok?"航线 "+v.counts.routes+"（商业 "+v.counts.commercial_routes+"）· "+fmtTime(v.mtime)+(v.unrated.length?" · <b>未定级机场 "+v.unrated.length+"</b>":""):esc(v.error||v.path),v.ok?(v.unrated.length?"warn":""):"bad"));
   h.push(tile("FR24 账号",cr.source?"已找到":"未找到",esc(cr.source||"fetch 无法登录"),cr.source?"ok":"bad"));
   h.push(tile("FR24 缓存",st?esc(st.rows)+" 行":(ca.db.exists?"—":"未创建"),st?"最后抓取 "+esc(st.last_fetch_fmt||"无")+" · "+Object.keys(st.targets_by_priority).map(function(k){return k+" "+st.targets_by_priority[k];}).join(" · ")+" · 过期 "+st.stale_targets:esc(ca.stats_error||""),st&&st.stale_targets?"warn":""));
-  h.push(tile("运行记录",esc(d.runs.count)+" 次",d.runs.latest?"最新 "+esc(d.runs.latest)+(d.runs.latest_has_decisions?"（含 decisions.json）":""):"无"));
+  h.push(tile("运行记录",esc(d.runs.count)+" 次",d.runs.latest?"最新 "+esc(d.runs.latest)+(d.runs.latest_has_decisions?"（含决策）":""):"无"));
   h.push("</div>");
   if(c.warnings.length)h.push('<div class="msg warn"><b>配置警告</b>'+errList(c.warnings)+"</div>");
   if(v.ok&&v.unrated.length)h.push('<div class="msg warn">未定级机场 '+v.unrated.length+"："+esc(v.unrated.join(", "))+'（在 <a href="#/config">rules/airport_grades.toml</a> 定级）</div>');
@@ -209,7 +209,7 @@ function pageResults(P,arg,tok){if(arg)return pageRun(P,arg,tok);
   d.runs.forEach(function(r){var c=r.counts||{},sum=function(pre){return Object.keys(c).filter(function(k){return k.indexOf(pre)===0;}).reduce(function(a,k){return a+c[k];},0);};
    var csvN=r.csv_counts?Object.keys(r.csv_counts).reduce(function(a,k){return a+r.csv_counts[k];},0):"";
    h.push('<tr class="click" data-run="'+esc(r.name)+'"><td class="mono"><b>'+esc(r.name)+"</b></td><td>"+esc(r.exported_at||(r.has_decisions?"未导出":"—"))+"</td><td>"+(r.counts?sum("CREATE"):"")+"</td><td>"+(r.counts?(c.UPDATE||0):"")+"</td><td>"+(r.counts?sum("RETIRE"):"")+"</td><td>"+(r.counts?sum("KEEP"):"")+"</td><td>"+csvN+"</td><td>"+(r.needs_review!=null?r.needs_review:"")+"</td><td>"+
-    (r.closure_ok==null?"":r.closure_ok?'<span class="tag ok">通过</span>':'<span class="tag bad">不平</span>')+"</td><td>"+r.files+(r.has_decisions?"":' <span class="tag">无 decisions.json</span>')+"</td></tr>");});
+    (r.closure_ok==null?"":r.closure_ok?'<span class="tag ok">通过</span>':'<span class="tag bad">不平</span>')+"</td><td>"+r.files+(r.has_decisions?"":' <span class="tag">无决策文件</span>')+"</td></tr>");});
   h.push("</tbody></table></div>");P.innerHTML=h.join("");
   $$("tr[data-run]",P).forEach(function(tr){tr.onclick=function(){location.hash="#/results/"+encodeURIComponent(tr.getAttribute("data-run"));};});
  }).catch(fail(P,tok));
@@ -223,22 +223,26 @@ function pageRun(P,run,tok){
   h.push("<h3>FlightOpsDesk 导入顺序</h3>"+(csv.length?'<ul class="flist">'+csv.map(function(f,i){return '<li><span><span class="ord">'+(f.name.indexOf("待复核")>=0?"?":(i+1)+".")+'</span><a href="'+fileUrl(run,f.name)+'" download>'+esc(f.name)+'</a></span><span class="n">'+fmtSize(f.size)+"</span></li>";}).join("")+"</ul>"+
    (csv.some(function(f){return f.name.indexOf("待复核")>=0;})?'<div class="muted" style="font-size:12px">"?" = 待复核，确认后再并入主 CSV</div>':""):'<div class="muted">无 CSV</div>'));
   h.push('<h3>其他文件</h3><ul class="flist">'+other.map(function(f){return '<li><a href="'+fileUrl(run,f.name)+'" download>'+esc(f.name)+'</a><span class="n">'+fmtSize(f.size)+"</span></li>";}).join("")+"</ul>");
-  h.push('<div class="row" style="margin-top:10px"><a class="btn" href="api/runs/'+encodeURIComponent(run)+"/zip?"+sq()+'" download>下载全部 (zip)</a>'+(info.files.some(function(f){return f.name==="decisions.json";})?'<button class="btn" id="reexport">重新导出</button>':"")+"</div>");
+  h.push('<div class="row" style="margin-top:10px"><a class="btn" href="api/runs/'+encodeURIComponent(run)+"/zip?"+sq()+'" download>下载全部 (zip)</a>'+(info.has_decisions?'<a class="btn" href="api/runs/'+encodeURIComponent(run)+"/report.html?"+sq()+'" download>离线报告 (html)</a><button class="btn" id="reexport">重新导出</button>':"")+"</div>");
   if(s.warnings&&s.warnings.length)h.push('<div class="msg warn">'+errList(s.warnings)+"</div>");
   if(info.log_tail)h.push('<details style="margin-top:10px"><summary>run.log</summary><pre class="preview">'+esc(info.log_tail)+"</pre></details>");
   h.push('</aside><div id="rep"><div class="muted"><span class="spinner"></span>加载结果…</div></div></div>');
   P.innerHTML=h.join("");
-  var rb=$("#reexport");if(rb)rb.onclick=function(){if(confirm("重新导出 "+run+"？（覆盖该目录的 xlsx / CSV / report.html）"))startJob("export",{run:run});};
-  if(!info.files.some(function(f){return f.name==="decisions.json";})){$("#rep").innerHTML='<div class="msg warn">这次运行没有 decisions.json，无法浏览结果。</div>';return;}
-  loadReport();
-  function loadReport(){
-   var R=$("#rep");R.innerHTML='<div class="muted"><span class="spinner"></span>加载结果…</div>';
-   api("GET","api/runs/"+encodeURIComponent(run)+"/report?"+sq({prev:st.prev})).then(function(payload){if(!alive(tok))return;
-    if(S.mounted)try{S.mounted.destroy();}catch(e){}
-    S.mounted=VccaReport.mount(R,payload,{header:false,tab:st.tab||"all",onTab:function(t){st.tab=t;},
-     fileUrl:function(n){return fileUrl(run,n);},diffRuns:info.earlier_runs,
-     onDiffChange:function(p){st.prev=p;st.tab="diff";loadReport();}});
-   }).catch(fail(R,tok));}
+  var rb=$("#reexport");if(rb)rb.onclick=function(){if(confirm("重新导出 "+run+"？（覆盖该目录的 xlsx / CSV / 结果数据）"))startJob("export",{run:run});};
+  if(!info.has_decisions){$("#rep").innerHTML='<div class="msg warn">这次运行没有决策文件，无法浏览结果。</div>';return;}
+  var R=$("#rep"),base="api/runs/"+encodeURIComponent(run),payload=null,detail=null;
+  /* table rows first; the per-row detail (2/3 of the data) only when a detail pane is opened; another comparison
+     run only fetches the diff */
+  function mount(){if(S.mounted)try{S.mounted.destroy();}catch(e){}
+   if(detail)payload.detail=detail;
+   S.mounted=VccaReport.mount(R,payload,{header:false,tab:st.tab||"all",onTab:function(t){st.tab=t;},
+    fileUrl:function(n){return fileUrl(run,n);},diffRuns:info.earlier_runs,
+    loadDetail:function(){return api("GET",base+"/report/detail?"+sq()).then(function(d){detail=d;return d;});},
+    onDiffChange:function(p){st.prev=p;st.tab="diff";loadDiff();}});}
+  function loadDiff(){R.innerHTML='<div class="muted"><span class="spinner"></span>对比中…</div>';
+   api("GET",base+"/diff?"+sq({prev:st.prev})).then(function(d){if(!alive(tok))return;payload.diff=d.diff;mount();}).catch(fail(R,tok));}
+  api("GET",base+"/report?"+sq()).then(function(d){if(!alive(tok))return;payload=d;
+   if(st.prev!=="auto"&&(!d.diff||d.diff.prev_run!==st.prev))loadDiff();else mount();}).catch(fail(R,tok));
  }).catch(fail(P,tok));
 }
 
