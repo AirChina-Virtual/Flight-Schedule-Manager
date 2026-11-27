@@ -1,7 +1,7 @@
 # vCCA 航季航班计划工具 —— 使用说明
 
 把 **CAAC 预先计划** + **FR24 实飞数据** 与 **VAMSYS 现行航线**（FlightOpsDesk 的 `workspaces.db`，只读）对账，输出
-FlightOpsDesk 导入 CSV、核查 xlsx 和 HTML 报告。设计与判定规则见 [docs/重构计划.md](docs/重构计划.md)。
+FlightOpsDesk 导入 CSV 和核查报告（网页 / 单文件 HTML）。设计与判定规则见 [docs/重构计划.md](docs/重构计划.md)。
 
 本工具只面向 **Linux 网页服务器**（Ubuntu/Debian，systemd + gunicorn 1 worker × 8 threads + nginx HTTPS）。
 部署步骤见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。日常使用都在网页里完成（第 8 节）；命令行主要给运维和开发用。
@@ -31,7 +31,7 @@ flowchart LR
     P["CAAC 计划 .xls"] --> B
     F["FR24 实飞<br/>（fetch 抓取）"] --> B
     V["VAMSYS workspaces.db"] --> B
-    B["build：逐条航线对账<br/>→ decisions.json.gz"] --> E["export：CSV / xlsx / 报告"]
+    B["build：逐条航线对账<br/>→ decisions.json.gz"] --> E["export：CSV / 报告"]
     E --> H["人工复核后<br/>导入 FlightOpsDesk"]
     H -. "同步 VAMSYS 后上传新库，再 build 一次：<br/>没有新 CSV = 已对平" .-> V
 ```
@@ -59,7 +59,7 @@ flowchart LR
    不影响本次抓取。
 2. **`build` 计算**：对账（见 1.3–1.5），每条航线一个"决定"，写入 `decisions.json.gz`；同时把每个目标的确定程度回写缓存，
    决定下次 `fetch` 抓谁。
-3. **`export` 导出**：只读决策文件，生成 CSV、`重算清单.xlsx`、结果页数据（`report.json.gz` 等）、`summary.json`，
+3. **`export` 导出**：只读决策文件，生成 CSV、结果页数据（`report.json.gz` 等）、`summary.json`，
    可对同一次计算重复导出。
 
 ### 1.3 build 内部流程
@@ -145,7 +145,7 @@ VAMSYS 里已经设了 End Date 的航线视为"停用中"，不重复停用；�
 - **去向核账**：VAMSYS 每条商业航线必须有且只有一个决定，总数对不上 `build` 就报错，不会导出半截结果。
 - **幂等**：把本次决定套用到 VAMSYS 后再算一次，应当没有任何变化。所以导入 CSV、上传新库后再跑，只会剩下真正的新变化。
 - **CSV 自检**：导出前检查列名、ID、时刻格式、星期拼写、机队 ID 是否存在，有问题就不写 CSV。
-- **人工复核**：删星期、未定级机场、机队回退等不确定的判断都标 `needs_review`，集中在 xlsx 的"9 人工复核"表和单独的 `_待复核` CSV。
+- **人工复核**：删星期、未定级机场、机队回退等不确定的判断都标 `needs_review`，集中在结果页的"待确认"筛选和单独的 `_待复核` CSV。
 - **阈值可调**：上面所有数字都在 `settings.toml` 的 `[thresholds]` 里（网页"设置 → 全部生效值"可查），报告里统计每条阈值影响了多少航线。
 
 ## 2. 目录布局
@@ -199,7 +199,7 @@ python vcca_plan.py            # 文字菜单
 python vcca_plan.py status     # 配置、计划文件、VAMSYS、账号、缓存新鲜度
 python vcca_plan.py fetch      # 增量抓取 FR24（按 P0/P1/P2 有效期）
 python vcca_plan.py build      # 计算 → seasons/<航季>/output/<时间>/decisions.json.gz
-python vcca_plan.py export     # 生成 xlsx / CSV / 结果页数据 / summary.json（--html 另写 report.html）
+python vcca_plan.py export     # 生成 CSV / 结果页数据 / summary.json（--html 另写 report.html）
 python vcca_plan.py run        # fetch + build + export
 python vcca_plan.py test       # 规则与格式测试（样本数据 tests/fixtures/home；--full：再用 $VCCA_HOME 真实数据只读验收）
 python vcca_plan.py web-user set 名字 | list | delete 名字    # 网页账号
@@ -224,7 +224,7 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
    绿 = 本时段实飞，红 = 计划内未执行，虚线 = 未到日期，黄 = 其他时段实飞，底行是整季各星期在本时段的实飞天数。
    一条航线有多个排期（如 CAO1008）时，详情列出"同航线其他时段" S1…Sn（点行切换），日历里每班后标 Sn 表示归入哪个排期，
    蓝 = 其他排期实飞，黄 = 不属于任何排期。
-3. 看 `重算清单.xlsx` 的 **9 人工复核** 表，处理 `_待复核` CSV 里的条目（确认无误的行可合并进对应主 CSV）。
+3. 在结果页点"待确认"逐条核对，处理 `_待复核` CSV 里的条目（确认无误的行可合并进对应主 CSV）。
 4. 按顺序在 FlightOpsDesk 导入：
    1. `01_airports_add_*.csv`（如有）
    2. `02_routes_retire_*.csv`（停用，写 End Date）
@@ -239,7 +239,6 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 
 | 文件 | 内容 |
 |---|---|
-| `重算清单.xlsx` | 0 总览 / 1 新增 / 2 调整 / 3 停用 / 4 计划外临时航班 / 5 待观察 / 6 一致 / 7 去回程缺失段 / 8 机队与机场审计 / 9 人工复核 |
 | `0x_*.csv` | FlightOpsDesk 导入文件，列与格式与历史文件一致（CRLF、无 BOM）；文件名末尾是行数 |
 | `*_待复核_*.csv` | 需要人工确认的同格式文件 |
 | `report.json.gz` / `report_detail.json.gz` | 结果页数据：表格行 / 每行详情（打开详情时才加载） |

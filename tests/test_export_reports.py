@@ -1,4 +1,4 @@
-"""export_xlsx sheets / row counts, export_html generation + diff_runs, report_summary."""
+"""export_html generation + diff_runs + report payload, report_summary."""
 
 import copy
 import json
@@ -9,67 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openpyxl import load_workbook
-
 from tests import _support as S
 
 sys.path.insert(0, str(S.WORK_DIR / "tests" / "fixtures" / "export"))
 import export_world as W  # noqa: E402
 
-from vcca import export_html as H, export_xlsx as X, report_summary as RS  # noqa: E402
+from vcca import export_html as H, report_summary as RS  # noqa: E402
 from vcca.models import dump_decisions, read_json_any  # noqa: E402
-
-
-class TestXlsx(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        meta, ds, vs = W.world()
-        cls.path = X.export_xlsx(Path(cls.tmp.name), meta, ds, S.cfg(), vs)
-        cls.wb = load_workbook(cls.path)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.wb.close()
-        cls.tmp.cleanup()
-
-    def data_rows(self, name):
-        return [r for r in self.wb[name].iter_rows(min_row=2, values_only=True) if any(v is not None for v in r)]
-
-    def test_sheets(self):
-        self.assertEqual(tuple(self.wb.sheetnames), X.SHEETS)
-
-    def test_row_counts(self):
-        expect = {"1 新增": 5, "2 调整": 5, "3 停用": 4, "4 计划外临时航班": 2, "5 待观察": 2, "6 一致": 2,
-                  "7 去回程缺失段": 2, "9 人工复核": 2}
-        for name, n in expect.items():
-            self.assertEqual(len(self.data_rows(name)), n, name)
-            ws = self.wb[name]
-            self.assertEqual(ws.freeze_panes, "A2", name)
-            self.assertTrue(ws.auto_filter.ref, name)
-
-    def test_update_sheet_fields(self):
-        ws = self.wb["2 调整"]
-        head = [c.value for c in ws[1]]
-        row = next(r for r in self.data_rows("2 调整") if r[0] == "100")
-        get = dict(zip(head, row))
-        self.assertEqual((get["现行起飞"], get["推荐起飞"]), ("01:00", "01:20"))
-        self.assertIn("按FR24实飞校准时刻", get["原因"])
-        self.assertEqual(get["CSV"], "03_routes_update")
-        row = dict(zip(head, next(r for r in self.data_rows("2 调整") if r[0] == "109")))
-        self.assertIn("一三五→一三", row["原因"])        # JSON day lists rendered as weekdays
-
-    def test_review_and_overview(self):
-        head = [c.value for c in self.wb["9 人工复核"][1]]
-        flags = {dict(zip(head, r))["复核标记"] for r in self.data_rows("9 人工复核")}
-        self.assertEqual(flags, {"WEEKDAY_DROPPED", "UNRATED_AIRPORT"})
-        text = "\n".join(str(v) for r in self.wb["0 总览"].iter_rows(values_only=True) for v in r if v is not None)
-        for frag in ("revision 7", "通过", "time_override_min_acts", "extra_only_hit", "04_routes_create_4.csv",
-                     "AIRPORT_ADD"):
-            self.assertIn(frag, text)
-        audit = "\n".join(str(v) for r in self.wb["8 机队与机场审计"].iter_rows(values_only=True) for v in r if v)
-        self.assertIn("ZBAL", audit)
-        self.assertIn("BAYANHOT", audit)
 
 
 class TestDiff(unittest.TestCase):

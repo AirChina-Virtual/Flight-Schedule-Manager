@@ -40,7 +40,7 @@ settings.toml + season.toml + rules/*.toml ($VCCA_HOME) ──> config.load_conf
            check_closure() -> models.dump_decisions(run_dir/'decisions.json.gz', meta, decisions)
            store.upsert_targets(result.target_states)          (refresh tiers for next fetch)
  export: models.load_decisions(run_dir) ──> (RunMeta, [Decision])      (decisions.json.gz, or legacy decisions.json)
-           export_xlsx.export_xlsx / export_csv.export_csv / export_html.write_report_files / report_summary.write_summary
+           export_csv.export_csv / export_html.write_report_files / report_summary.write_summary
 ```
 
 `build` writes; `export` only reads the decisions (re-exportable). `config.decisions_file(run_dir)` /
@@ -94,7 +94,6 @@ Functions: `describe_reason(reason)`, `describe_reasons(list)`, `dump_decisions(
 | `fleets` | 5 | `recommend_fleets(cfg, op, orig, dest, route_type=, plan_fd2=, fr24_fleet_ids=, vamsys_fleet_ids=) -> FleetRecommendation`, `audit_fleets -> FleetAudit`, `body_tier_from_codes`, `fleet_usage` |
 | `reconcile` | 5 | `reconcile(...) -> BuildResult` (pure), `calibrate_slots -> [CalibratedSlot]`, `pair_slots`, `check_closure`, `apply_decisions`, `target_states_from`, `build(cfg) -> run_dir` (CLI) |
 | `export_csv` | 6 | `export_csv(run_dir, meta, decisions, cfg, vamsys) -> [Path]`, `decision_to_row`, `validate_rows`; `COLUMNS`, `STEM_CATEGORIES` (data, done) |
-| `export_xlsx` | 6 | `export_xlsx(run_dir, meta, decisions, cfg, vamsys=None) -> Path`; `SHEETS` |
 | `export_html` | 6 | `build_payload` (report payload `v` = `REPORT_VERSION`, `rows` with `rn`/`dd`/`gap`, `airports`, `audit` = `fleet_airport_audit`, `detail`), `write_report_files` / `ensure_report_files` / `iter_report_html`, `export_html(run_dir, meta, decisions, cfg, previous_run_dir=None) -> Path`, `diff_runs` |
 | `report_summary` | 6 | `summarize, write_summary, print_summary`; `setup_run_log` (done) |
 

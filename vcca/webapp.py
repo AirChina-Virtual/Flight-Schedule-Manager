@@ -336,7 +336,7 @@ def _file_meta(p: Path) -> dict[str, Any]:
 
 def _kind(name: str) -> str:
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    return {"csv": "csv", "xlsx": "xlsx", "html": "html", "json": "json", "log": "log"}.get(ext, "other")
+    return {"csv": "csv", "html": "html", "json": "json", "log": "log"}.get(ext, "other")
 
 
 def csv_import_order(names: Iterable[str]) -> list[str]:
@@ -761,7 +761,7 @@ class App:
                 st = p.stat()
                 files.append({"name": n, "size": st.st_size, "mtime": st.st_mtime, "kind": _kind(n)})
         order = {n: i for i, n in enumerate(csv_import_order(f["name"] for f in files if f["kind"] == "csv"))}
-        kind_rank = {"csv": 0, "xlsx": 1, "html": 2, "json": 3, "log": 4, "other": 5}
+        kind_rank = {"csv": 0, "html": 1, "json": 2, "log": 3, "other": 4}
         files.sort(key=lambda f: (kind_rank[f["kind"]], order.get(f["name"], 0), f["name"]))
         log_tail = ""
         try:

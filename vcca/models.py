@@ -892,7 +892,7 @@ def _fmt_param(v: Any, key: str | None = None) -> str:
 
 
 def describe_reason(reason: Reason | dict) -> str:
-    """Reason -> Chinese sentence for reports/xlsx. Unknown codes render as 'CODE(k=v, ...)'."""
+    """Reason -> Chinese sentence for the reports. Unknown codes render as 'CODE(k=v, ...)'."""
     if isinstance(reason, dict):
         reason = Reason.from_dict(reason)
     tpl = REASON_TEXT.get(reason.code)

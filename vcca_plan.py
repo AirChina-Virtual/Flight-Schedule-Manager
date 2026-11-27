@@ -5,7 +5,7 @@
     python vcca_plan.py fetch [--deep] [--flights CA1,CA2] [--regs B-1,B-2] [--boards ZBAA] [--search] [--fleet-pages]
                               [--dry-run]
     python vcca_plan.py build                compute -> output/<time>/decisions.json.gz
-    python vcca_plan.py export [--run NAME]  decisions -> xlsx / csv / report data / summary (--html: report.html)
+    python vcca_plan.py export [--run NAME]  decisions -> csv / report data / summary (--html: report.html)
     python vcca_plan.py compact-runs [--write]  shrink older run folders (gzip decisions, drop report.html)
     python vcca_plan.py run [--deep]         fetch + build + export
     python vcca_plan.py test [--full]        unittest discovery in tests/ (fixture data; --full: real $VCCA_HOME, read only)
@@ -84,9 +84,9 @@ def cmd_build(args) -> int:
 
 
 def cmd_export(args) -> int:
-    """Decisions of one run (default: latest) -> xlsx + FlightOpsDesk CSVs + report.json.gz / report_detail.json.gz
+    """Decisions of one run (default: latest) -> FlightOpsDesk CSVs + report.json.gz / report_detail.json.gz
     (the result page; ``--html``: also the single-file report.html) + summary.json."""
-    from vcca import export_csv, export_html, export_xlsx, report_summary, vamsys
+    from vcca import export_csv, export_html, report_summary, vamsys
     from vcca.models import load_decisions
 
     cfg = _load_cfg(args)
@@ -99,11 +99,10 @@ def cmd_export(args) -> int:
     meta, decisions = load_decisions(run_dir)
     vs = vamsys.load_vamsys(cfg)
     prev_dir = export_html.previous_run(cfg, run_dir)
-    paths = [export_xlsx.export_xlsx(run_dir, meta, decisions, cfg, vs)]
     previous = (prev_dir.name, load_decisions(prev_dir)[1]) if prev_dir else None
     payload = export_html.build_payload(meta, decisions, cfg, vamsys=vs, previous=previous)
     del previous
-    paths += export_html.write_report_files(run_dir, payload)
+    paths = export_html.write_report_files(run_dir, payload)
     del payload
     html = run_dir / export_html.HTML_NAME
     if getattr(args, "html", False):
@@ -349,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--fleet-pages", action="store_true", help="先读取 FR24 机队页面（默认每 7 天一次，--deep 也会读）")
     f.add_argument("--dry-run", action="store_true", help="只列出将抓的目标与请求数")
     sub.add_parser("build", help="计算 → output/<时间>/decisions.json.gz")
-    e = sub.add_parser("export", help="决策 → xlsx / csv / 报告数据 / summary")
+    e = sub.add_parser("export", help="决策 → csv / 报告数据 / summary")
     e.add_argument("--run", help="运行目录名（默认最新）")
     e.add_argument("--html", action="store_true", help="另写单文件离线报告 report.html")
     cr = sub.add_parser("compact-runs", help="压缩旧运行目录（decisions.json → .gz，删 report.html；默认只预览）")
