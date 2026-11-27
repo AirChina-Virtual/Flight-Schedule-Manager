@@ -431,7 +431,7 @@ var CMDS=[["日常"],["run","play","抓取 → 计算 → 导出 · 访问 FR24"
  ["build","compute","生成本航季的航线结论"],["export","export","CSV 与结果页数据"],["检查"],["status","check","配置、计划文件、VAMSYS、账号、缓存"],["test","flask","规则与格式测试"]];
 function pageJobs(P,arg,tok){
  P.innerHTML=head("运行任务","Operations","同一时间只运行一个任务；运行期间暂停保存设置与上传数据。")+'<div class="jobs"><aside class="cmds" aria-label="任务" id="cmds"></aside><div class="jobmain"><div id="jobview"></div><section aria-label="任务历史"><div class="row between">'+h2("任务历史","History")+'<span class="sp"></span><span class="muted small">时间按本机时区（'+tzLabel()+'）</span></div><div class="card scroll" id="hist"></div></section></div></div>';
- var sel=S.selCmd||"fetch",opts={dry_run:true},runs=[],stats=null,view=null;
+ var sel=S.selCmd||"fetch",opts=S.jobOpts||(S.jobOpts={dry_run:true}),runs=[],stats=null,view=null;   /* options survive the reload after a job */
  function sw(name,label,hint){return '<label class="tg"><span>'+label+(hint?'<span class="muted small">'+hint+"</span>":"")+'</span><input type="checkbox" role="switch" class="sw" data-o="'+name+'"'+(opts[name]?" checked":"")+"></label>";}
  function field(name,label,ph){return '<label class="field"><span>'+label+'</span><input class="in" type="text" data-o="'+name+'" placeholder="'+ph+'" autocomplete="off" value="'+esc(opts[name]||"")+'"></label>';}
  function options(cmd){
