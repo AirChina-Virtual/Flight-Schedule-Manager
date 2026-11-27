@@ -4,11 +4,19 @@ Targets (plan 6.1):
   flight numbers = CAAC plan numbers  ∪  VAMSYS commercial target-op numbers  ∪  numbers discovered in the cache
                    (rows since season start whose callsign belongs to a target op; deduplicated by number);
   registrations  = regs that flew a target-op flight (actual) since season start (from the store), auto-added;
-                   dropped after ``cfg.fetch.reg_drop_after_days`` unseen. CAO (cargo-op) regs every run; all regs
-                   with --deep or every ``cfg.fetch.deep_scan_every_days`` (meta ``last_deep_scan_at``); regs never
-                   fetched (or whose last fetch failed) are always due.
+                   dropped after ``cfg.fetch.reg_drop_after_days`` unseen  ∪  regs on the FR24 fleet pages of the
+                   target operators (reason 'fleet_page'; never dropped while listed). CAO (cargo-op) regs every run;
+                   all regs with --deep or every ``cfg.fetch.deep_scan_every_days`` (meta ``last_deep_scan_at``); regs
+                   never fetched (or whose last fetch failed) are always due.
   boards/search  = only when requested (--boards ICAO,... / --search). Search queries = 5-char prefixes of the
                    flight targets (as the former fetch_search_index.py script), stored in the store's search_queries table.
+
+Fleet pages: refreshed before the targets are derived, when --fleet-pages or --deep is given, or (not in a run
+restricted to explicit targets) every ``cfg.fetch.fleet_page_every_days`` (meta ``last_fleet_page_at``). One request per
+target operator, plus one for the airline listing while an operator's page slug is unknown (cached in meta
+``fleet_page_slugs``); the lists are kept in meta ``fleet_page_lists``. A page that cannot be loaded or read keeps the
+previous list, gives one warning and leaves ``last_fleet_page_at`` unchanged (retried next run); without any list the
+registration targets are the cache-derived ones. A failure here never stops the fetch.
 
 Tiers (plan 6.2, priorities stored in the ``targets`` table; P1/P2 written back by reconcile.build):
   P0 never fetched / last failed -> due now;  P1 uncertain -> TTL ttl_uncertain_h;  P2 -> TTL ttl_stable_h.
@@ -20,11 +28,13 @@ recover x1.25 per 20 successes; 401/403 -> the client re-logs in once, a second 
 ``max_consecutive_failures`` -> stop. Every result is upserted + logged immediately, so re-running resumes
 (fetched targets are no longer due). Progress + ETA via ``progress`` (default: a log line every ~5 s).
 ``--dry-run``: build the FetchPlan and print it; ``est_requests`` equals what a real run sends (one request per
-item, page 1 only; 429 retries excepted).
+item, page 1 only, plus the fleet page requests; 429 retries excepted). A dry run reads no page, so registrations
+that a due refresh would add are not in its items.
 """
 
 from __future__ import annotations
 
+import json
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -47,6 +57,9 @@ _PRIO_RANK = {Priority.P0: 0, Priority.P1: 1, Priority.P2: 2}
 _KIND_RANK = {"flight": 0, "reg": 1, "board": 2, SEARCH_KIND: 3}
 RATE_LIMIT_RETRIES = 3
 META_LAST_DEEP = "last_deep_scan_at"
+META_LAST_FLEET = "last_fleet_page_at"
+META_FLEET_LISTS = "fleet_page_lists"             # JSON {op: {"fetched_at": ts, "aircraft": {reg: type code}}}
+META_FLEET_SLUGS = "fleet_page_slugs"             # JSON {op: FR24 airline page slug}
 
 
 @dataclass(slots=True)
@@ -62,11 +75,12 @@ class FetchPlan:
     items: list[FetchItem] = field(default_factory=list)
     skipped_fresh: int = 0           # targets not due (within TTL)
     deep: bool = False               # all registrations scheduled (sets meta last_deep_scan_at when completed)
+    page_requests: int = 0           # fleet page requests of this run (sent before the items are planned)
 
     @property
     def est_requests(self) -> int:
-        """One request per item (page 1 only)."""
-        return len(self.items)
+        """One request per item (page 1 only) plus the fleet page requests."""
+        return len(self.items) + self.page_requests
 
     def by_priority(self) -> dict[str, int]:
         c = Counter(str(i.priority) for i in self.items)
@@ -101,7 +115,8 @@ class FetchRunReport:
     stop_reason: str = ""
     elapsed_s: float = 0.0
     dry_run: bool = False
-    requests: int = 0                # HTTP requests attempted (incl. 429 retries)
+    requests: int = 0                # HTTP requests attempted (incl. 429 retries and fleet pages)
+    page_requests: int = 0           # of which fleet pages / airline listing
     rate_limited: int = 0
     failures: list[tuple[str, str, str]] = field(default_factory=list)   # (kind, query, error)
 
@@ -225,6 +240,135 @@ def discover_from_rows(cfg: "Config", rows: Iterable[dict]) -> CacheDiscovery:
     return d
 
 
+# ------------------------------------------------------------------ fleet pages ---------------------------------------
+def _meta_dict(store: "FR24Store", key: str) -> dict:
+    try:
+        d = json.loads(store.get_meta(key) or "{}")
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def fleet_page_regs(cfg: "Config", store: "FR24Store") -> dict[str, set[str]]:
+    """reg -> target operators whose stored FR24 fleet list contains it."""
+    lists = _meta_dict(store, META_FLEET_LISTS)
+    out: dict[str, set[str]] = {}
+    for op in cfg.target_ops:
+        entry = lists.get(op)
+        aircraft = entry.get("aircraft") if isinstance(entry, dict) else None
+        for reg in aircraft or ():
+            out.setdefault(reg, set()).add(op)
+    return out
+
+
+def fleet_pages_due(cfg: "Config", store: "FR24Store", *, now: int) -> bool:
+    """Scheduled refresh: never completed, or ``cfg.fetch.fleet_page_every_days`` ago."""
+    try:
+        last = int(store.get_meta(META_LAST_FLEET) or 0)
+    except ValueError:
+        last = 0
+    return not last or now - last >= cfg.fetch.fleet_page_every_days * 86400
+
+
+def fleet_page_requests(cfg: "Config", store: "FR24Store") -> int:
+    """Requests one refresh sends: a page per target operator, plus the airline listing while a slug is unknown."""
+    slugs = _meta_dict(store, META_FLEET_SLUGS)
+    return len(cfg.target_ops) + any(not slugs.get(op) for op in cfg.target_ops)
+
+
+@dataclass(slots=True)
+class FleetRefresh:
+    pages: int = 0                   # page requests (429 retries not counted)
+    requests: int = 0                # HTTP requests attempted
+    rate_limited: int = 0
+    counts: dict[str, int] = field(default_factory=dict)      # op -> aircraft on the page just read
+    added: list[str] = field(default_factory=list)            # regs not on any stored list before
+    removed: list[str] = field(default_factory=list)          # regs no longer listed
+    errors: list[str] = field(default_factory=list)           # pages that failed to load / read
+    unlisted: list[str] = field(default_factory=list)         # operators FR24's airline listing does not have
+
+
+def refresh_fleet_pages(cfg: "Config", store: "FR24Store", client: "FR24Client", *, bucket: "TokenBucket",
+                        log: LogFn = print, now_fn: Callable[[], float] = time.time) -> FleetRefresh:
+    """Read the FR24 fleet page of every target operator and store the lists (each as soon as it is read). Never
+    raises for a page: failures are collected, logged as one warning, and the previous list stays. A page that is
+    still rate limited after the retries ends the refresh (the remaining pages would only wait out the same limit)."""
+    from .fr24_client import FR24ParseError, FR24RateLimited
+
+    res = FleetRefresh()
+    before = set(fleet_page_regs(cfg, store))
+    lists = _meta_dict(store, META_FLEET_LISTS)
+    slugs = _meta_dict(store, META_FLEET_SLUGS)
+    total = fleet_page_requests(cfg, store)
+    progress = _Progress(log, every_s=0.0)
+
+    def request(label: str, call: Callable[[], dict]) -> dict:
+        res.pages += 1
+        try:
+            for attempt in range(RATE_LIMIT_RETRIES + 1):
+                bucket.acquire()
+                res.requests += 1
+                try:
+                    out = call()
+                except FR24RateLimited as e:
+                    res.rate_limited += 1
+                    bucket.on_rate_limited(e.retry_after)
+                    log(f"  429 限流: {label}，速率降至 {bucket.rate:.2f}/s 并退避")
+                    if attempt == RATE_LIMIT_RETRIES:
+                        raise
+                    continue
+                bucket.on_success()
+                return out
+        finally:
+            progress(res.pages, total, label)
+
+    limited = False
+    missing = [op for op in cfg.target_ops if not slugs.get(op)]
+    if missing:
+        try:
+            directory = request("航司列表", client.airline_directory)
+        except Exception as e:  # noqa: BLE001 - never abort the fetch over a data page
+            res.errors.append(f"航司列表: {str(e)[:200]}")
+            limited = isinstance(e, FR24RateLimited)
+        else:
+            slugs.update({op: directory[op] for op in missing if op in directory})
+            res.unlisted = [op for op in missing if op not in directory]
+            store.set_meta(META_FLEET_SLUGS, json.dumps(slugs))
+
+    for op in () if limited else cfg.target_ops:
+        slug = slugs.get(op)
+        if not slug:
+            continue
+        try:
+            aircraft = request(f"机队页面 {op}", lambda: client.fleet_page(slug, op))
+        except Exception as e:  # noqa: BLE001
+            res.errors.append(f"{op}: {str(e)[:200]}")
+            if isinstance(e, FR24ParseError) or getattr(e, "http_status", None) == 404:
+                del slugs[op]                          # the slug may have changed: look it up again next time
+                store.set_meta(META_FLEET_SLUGS, json.dumps(slugs))
+            if isinstance(e, FR24RateLimited):
+                break
+            continue
+        res.counts[op] = len(aircraft)
+        lists[op] = {"fetched_at": int(now_fn()), "aircraft": aircraft}
+        store.set_meta(META_FLEET_LISTS, json.dumps(lists, separators=(",", ":")))
+
+    after = set(fleet_page_regs(cfg, store))
+    res.added = sorted(after - before)
+    res.removed = sorted(before - after)
+    if res.counts:
+        log("FR24 机队页面: " + "  ".join(f"{op} {n} 架" for op, n in res.counts.items())
+            + f"（新出现 {len(res.added)}，不再列出 {len(res.removed)}）")
+    if res.unlisted:
+        log(f"提示: FR24 航司列表里没有 {' '.join(res.unlisted)}，这些航司只用缓存推导的注册号")
+    if res.errors:
+        log(f"警告: FR24 机队页面未能更新（{'；'.join(res.errors)}）。沿用上次的列表（没有则只用缓存推导的注册号），"
+            "下次运行重试")
+    else:
+        store.set_meta(META_LAST_FLEET, str(int(now_fn())))
+    return res
+
+
 def derive_targets(cfg: "Config", plan: "PlanData", vamsys: "VamsysSnapshot", store: "FR24Store",
                    *, now: int | None = None) -> list[TargetState]:
     """All flight + reg targets per plan 6.1, merged with existing ``targets`` rows (priority/last_ok kept).
@@ -255,6 +399,11 @@ def derive_targets(cfg: "Config", plan: "PlanData", vamsys: "VamsysSnapshot", st
         if last < drop_before:
             continue
         reg_reason[reg] = "cao" if disc.reg_ops.get(reg, set()) & cargo else "fleet"
+    for reg, listed_by in sorted(fleet_page_regs(cfg, store).items()):
+        if listed_by & cargo:
+            reg_reason[reg] = "cao"                       # on a cargo operator's fleet page: fetched every run
+        else:
+            reg_reason.setdefault(reg, "fleet_page")      # also when too long unseen: it is still in the fleet
 
     existing = {(t.query, str(t.kind)): t for t in store.iter_targets()}
     fetched = store.last_fetches()
@@ -276,7 +425,8 @@ def derive_targets(cfg: "Config", plan: "PlanData", vamsys: "VamsysSnapshot", st
 
 
 def stale_reg_targets(store: "FR24Store", derived: Sequence[TargetState]) -> list[tuple[str, TargetKind]]:
-    """Registration targets in the store that are no longer derived (unseen > reg_drop_after_days)."""
+    """Registration targets in the store that are no longer derived (unseen > reg_drop_after_days and not on a
+    fleet page)."""
     keep = {t.query for t in derived if str(t.kind) == "reg"}
     return [(t.query, TargetKind.REG) for t in store.iter_targets(TargetKind.REG) if t.query not in keep]
 
@@ -348,10 +498,11 @@ def plan_fetch(cfg: "Config", targets: Sequence[TargetState], *, now: int | None
 
 # ------------------------------------------------------------------ execution ----------------------------------------
 class _Progress:
-    """Default progress: a log line every ``every_s`` seconds and at the end, with rate and ETA."""
+    """Default progress: a log line every ``every_s`` seconds and at the end, with rate and ETA. ``offset``:
+    requests already sent before this queue (fleet pages), counted in the shown [done/total]."""
 
-    def __init__(self, log: LogFn, every_s: float = 5.0):
-        self.log, self.every_s = log, every_s
+    def __init__(self, log: LogFn, every_s: float = 5.0, offset: int = 0):
+        self.log, self.every_s, self.offset = log, every_s, offset
         self.t0 = time.monotonic()
         self.last = 0.0
 
@@ -362,7 +513,8 @@ class _Progress:
         self.last = now
         el = now - self.t0
         eta = (el / done) * (total - done) if done else 0.0
-        self.log(f"  [{done}/{total}] {query:<10} 已用 {_fmt_s(el)}  预计剩余 {_fmt_s(eta)}")
+        self.log(f"  [{done + self.offset}/{total + self.offset}] {query:<10} 已用 {_fmt_s(el)}  "
+                 f"预计剩余 {_fmt_s(eta)}")
 
 
 def _fmt_s(s: float) -> str:
@@ -381,7 +533,7 @@ def run_fetch(cfg: "Config", store: "FR24Store", client: "FR24Client", fetch_pla
     if not fetch_plan.items:
         return rep
     bucket = bucket or TokenBucket(cfg.fetch.rate_per_sec)
-    progress = progress or _Progress(log)
+    progress = progress or _Progress(log, offset=fetch_plan.page_requests)
     max_fail = max(1, int(cfg.fetch.max_consecutive_failures))
     known = {(t.query, str(t.kind)): t for t in store.iter_targets()}
     known_numbers = {q for (q, k) in known if k == "flight"} | {i.query for i in fetch_plan.items if str(i.kind) == "flight"}
@@ -516,7 +668,8 @@ def _print_plan(fp: FetchPlan, targets: Sequence[TargetState], cfg: "Config", lo
 
     log(f"目标: 班号 {tk.get('flight', 0)}（{top('flight')}）  注册号 {tk.get('reg', 0)}（{top('reg')}）")
     log("目标级别: " + "  ".join(f"{k}/{p} {n}" for (k, p), n in sorted(tp.items())))
-    log(f"本次将抓取 {fp.est_requests} 个请求（未到期跳过 {fp.skipped_fresh}）"
+    pages = f"含 FR24 机队页面 {fp.page_requests} 个；" if fp.page_requests else ""
+    log(f"本次将抓取 {fp.est_requests} 个请求（{pages}未到期跳过 {fp.skipped_fresh}）"
         f"{'，含全机队注册号扫描' if fp.deep else ''}")
     log("  按类别/级别: " + "  ".join(f"{k}: {v}" for k, v in fp.by_kind_priority().items()))
     log("  按原因: " + "  ".join(f"{k} {v}" for k, v in fp.by_reason().items()))
@@ -525,65 +678,99 @@ def _print_plan(fp: FetchPlan, targets: Sequence[TargetState], cfg: "Config", lo
         basis = f"按上次实测 {measured_rps:.2f} 次/秒" if measured_rps else f"按限速 {cfg.fetch.rate_per_sec:g} 次/秒"
         log(f"  预计耗时 ≈ {_fmt_s(fp.est_requests / rps)}（{basis}）")
         head = fp.items[:sample]
-        log("  前 %d 项: " % len(head) + " ".join(f"{i.kind}:{i.query}({i.priority}/{i.reason})" for i in head))
+        if head:
+            log("  前 %d 项: " % len(head) + " ".join(f"{i.kind}:{i.query}({i.priority}/{i.reason})" for i in head))
+
+
+def _login(cfg: "Config", log: LogFn) -> "tuple[FR24Client | None, str]":
+    """(logged-in client, '') or (None, why)."""
+    from .fr24_client import FR24AuthError, FR24Client
+
+    client = FR24Client(cfg)
+    try:
+        client.login()
+    except FR24AuthError as e:
+        log(f"登录失败: {e}")
+        return None, str(e)
+    log(f"FR24 会话就绪（{'缓存会话' if client.session_source == 'cache' else '新登录'}）")
+    return client, ""
 
 
 def fetch(cfg: "Config", *, deep: bool = False, flights: Iterable[str] | None = None,
           regs: Iterable[str] | None = None, boards: Iterable[str] | None = None, search: bool = False,
-          dry_run: bool = False, log: LogFn = print, client: "FR24Client | None" = None,
-          now: int | None = None) -> FetchRunReport:
+          fleet_pages: bool = False, dry_run: bool = False, log: LogFn = print,
+          client: "FR24Client | None" = None, now: int | None = None,
+          bucket: TokenBucket | None = None) -> FetchRunReport:
     """CLI entry for ``vcca_plan.py fetch``: open store (created on first run), load plan + VAMSYS,
-    derive targets, plan, (dry-run: print and return), log in, run. ``client`` may be injected (tests)."""
+    (refresh the fleet pages when due: log in first), derive targets, plan, (dry-run: print and return, no
+    request at all), log in, run. ``client`` / ``bucket`` may be injected (tests)."""
     from . import caac, vamsys
     from .fr24_store import FR24Store
 
     flights = list(flights) if flights else None
     regs = list(regs) if regs else None
     boards = list(boards) if boards else None
+    at = int(now if now is not None else time.time())
+    own_client = client is None
+    login_error = ""
+    bucket = bucket or TokenBucket(cfg.fetch.rate_per_sec)
     with FR24Store.open(cfg) as store:
-        plan = caac.load_plan(cfg)
-        vs = vamsys.load_vamsys(cfg)
-        targets = derive_targets(cfg, plan, vs, store, now=now)
-        last_deep = store.get_meta(META_LAST_DEEP)
-        fp = plan_fetch(cfg, targets, now=now, deep=deep, flights=flights, regs=regs, boards=boards, search=search,
-                        last_deep_scan_at=int(last_deep) if last_deep else None,
-                        cao_regs=[t.query for t in targets if str(t.kind) == "reg" and t.reason == "cao"])
         try:
-            measured = float(store.get_meta(META_LAST_RPS) or 0) or None
-        except ValueError:
-            measured = None
-        _print_plan(fp, targets, cfg, log, measured_rps=measured)
-        if dry_run:
-            log("（--dry-run：未发送任何请求）")
-            return FetchRunReport(planned=fp.est_requests, dry_run=True)
-
-        store.upsert_targets(targets)
-        stale = stale_reg_targets(store, targets)
-        if stale:
-            store.delete_targets(stale)
-            log(f"移出 {len(stale)} 个超过 {cfg.fetch.reg_drop_after_days} 天未见的注册号目标")
-        if not fp.items:
-            log("没有到期的目标。")
-            return FetchRunReport()
-
-        own_client = client is None
-        if own_client:
-            from .fr24_client import FR24AuthError, FR24Client
-
-            client = FR24Client(cfg)
+            plan = caac.load_plan(cfg)
+            vs = vamsys.load_vamsys(cfg)
+            pages_due = bool(fleet_pages or deep) or (not (flights or regs or boards)
+                                                     and fleet_pages_due(cfg, store, now=at))
+            pages: FleetRefresh | None = None
+            if pages_due and not dry_run:
+                if client is None:
+                    client, login_error = _login(cfg, log)
+                if client is not None:
+                    pages = refresh_fleet_pages(cfg, store, client, bucket=bucket, log=log,
+                                                now_fn=time.time if now is None else lambda: at)
+            targets = derive_targets(cfg, plan, vs, store, now=at)
+            last_deep = store.get_meta(META_LAST_DEEP)
+            fp = plan_fetch(cfg, targets, now=at, deep=deep, flights=flights, regs=regs, boards=boards,
+                            search=search, last_deep_scan_at=int(last_deep) if last_deep else None,
+                            cao_regs=[t.query for t in targets if str(t.kind) == "reg" and t.reason == "cao"])
+            if pages_due:
+                fp.page_requests = pages.pages if pages else (fleet_page_requests(cfg, store) if dry_run else 0)
             try:
-                client.login()
-            except FR24AuthError as e:
-                log(f"登录失败: {e}")
-                return FetchRunReport(planned=fp.est_requests, stopped_early=True, stop_reason=f"auth: {e}")
-            log(f"FR24 会话就绪（{'缓存会话' if client.session_source == 'cache' else '新登录'}）")
-        try:
-            rep = run_fetch(cfg, store, client, fp, log=log)
+                measured = float(store.get_meta(META_LAST_RPS) or 0) or None
+            except ValueError:
+                measured = None
+            _print_plan(fp, targets, cfg, log, measured_rps=measured)
+            if dry_run:
+                if pages_due:
+                    log("机队页面到期：实际运行会先读取页面，上面新出现的注册号加入本次抓取（本预览按已保存的列表计算）")
+                log("（--dry-run：未发送任何请求）")
+                return FetchRunReport(planned=fp.est_requests, dry_run=True)
+
+            store.upsert_targets(targets)
+            stale = stale_reg_targets(store, targets)
+            if stale:
+                store.delete_targets(stale)
+                log(f"移出 {len(stale)} 个超过 {cfg.fetch.reg_drop_after_days} 天未见（且不在机队页面上）的注册号目标")
+            if fp.items and client is None and not login_error:
+                client, login_error = _login(cfg, log)
+            if login_error:
+                return FetchRunReport(planned=len(fp.items), stopped_early=True, stop_reason=f"auth: {login_error}")
+            if fp.items:
+                rep = run_fetch(cfg, store, client, fp, log=log, bucket=bucket)
+            else:
+                log("没有到期的目标。")
+                rep = FetchRunReport()
+            if pages:
+                rep.page_requests = pages.requests
+                rep.requests += pages.requests
+                rep.rate_limited += pages.rate_limited
+            if not fp.items:
+                return rep
         finally:
-            if own_client:
+            if own_client and client is not None:
                 client.close()
+        of_pages = f"，机队页面 {rep.page_requests}" if rep.page_requests else ""
         log(f"完成 {rep.done}/{rep.planned}：成功 {rep.ok}  失败 {rep.failed}  请求 {rep.requests}"
-            f"（429 {rep.rate_limited}）  新增行 {rep.rows_inserted}  更新行 {rep.rows_updated}  "
+            f"（429 {rep.rate_limited}{of_pages}）  新增行 {rep.rows_inserted}  更新行 {rep.rows_updated}  "
             f"用时 {_fmt_s(rep.elapsed_s)}")
         if rep.new_numbers:
             log(f"发现计划外班号 {len(rep.new_numbers)}: {' '.join(rep.new_numbers[:30])}")

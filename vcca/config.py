@@ -204,6 +204,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "deep_scan_every_days": 7,
         "reg_drop_after_days": 30,
         "max_consecutive_failures": 8,
+        "fleet_page_every_days": 7,       # FR24 airline fleet pages as a registration source (also --fleet-pages / --deep)
     },                                    # the cache itself is always $VCCA_HOME/cache/fr24_cache.db
     "thresholds": {},                     # see Thresholds dataclass defaults
 }
@@ -270,6 +271,7 @@ class FetchSettings:
     deep_scan_every_days: int = 7
     reg_drop_after_days: int = 30
     max_consecutive_failures: int = 8
+    fleet_page_every_days: int = 7
 
 
 # ------------------------------------------------------------------ rules ------------------------------------------

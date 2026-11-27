@@ -2,7 +2,8 @@
 
     python vcca_plan.py                      text menu
     python vcca_plan.py status               config, plan files, VAMSYS, credentials, FR24 cache
-    python vcca_plan.py fetch [--deep] [--flights CA1,CA2] [--regs B-1,B-2] [--boards ZBAA] [--search] [--dry-run]
+    python vcca_plan.py fetch [--deep] [--flights CA1,CA2] [--regs B-1,B-2] [--boards ZBAA] [--search] [--fleet-pages]
+                              [--dry-run]
     python vcca_plan.py build                compute -> output/<time>/decisions.json.gz
     python vcca_plan.py export [--run NAME]  decisions -> xlsx / csv / report data / summary (--html: report.html)
     python vcca_plan.py compact-runs [--write]  shrink older run folders (gzip decisions, drop report.html)
@@ -68,7 +69,8 @@ def cmd_fetch(args) -> int:
 
     cfg = _load_cfg(args)
     rep = fr24_fetch.fetch(cfg, deep=args.deep, flights=_csv_list(args.flights), regs=_csv_list(args.regs),
-                           boards=_csv_list(args.boards), search=args.search, dry_run=args.dry_run)
+                           boards=_csv_list(args.boards), search=args.search, dry_run=args.dry_run,
+                           fleet_pages=getattr(args, "fleet_pages", False))          # `run` has no such flag
     return 1 if rep.stopped_early else 0
 
 
@@ -344,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--regs", help="只抓这些注册号（逗号分隔）")
     f.add_argument("--boards", help="抓这些机场看板（逗号分隔 ICAO）")
     f.add_argument("--search", action="store_true", help="刷新搜索索引")
+    f.add_argument("--fleet-pages", action="store_true", help="先读取 FR24 机队页面（默认每 7 天一次，--deep 也会读）")
     f.add_argument("--dry-run", action="store_true", help="只列出将抓的目标与请求数")
     sub.add_parser("build", help="计算 → output/<时间>/decisions.json.gz")
     e = sub.add_parser("export", help="决策 → xlsx / csv / 报告数据 / summary")
