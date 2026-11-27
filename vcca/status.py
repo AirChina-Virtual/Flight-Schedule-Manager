@@ -139,7 +139,7 @@ def print_status(d: dict[str, Any], print=print) -> int:  # noqa: A002 - injecta
         return 1
     c = d["config"]
     print(f"数据目录    {c['home']}")
-    print(f"全站设置    {c['settings_file']}" + ("" if c["settings_file_exists"] else "  (不存在，全部用默认值)"))
+    print(f"全局设置    {c['settings_file']}" + ("" if c["settings_file_exists"] else "  (不存在，全部用默认值)"))
     print(f"航季        {c['season_label']}  [{c['season_name']}]  {c['season_file']}"
           + ("" if c["season_file_exists"] else "  (无 season.toml，用默认值)"))
     print(f"起止        {c['start_date']} ~ {c['end_date']}  ({'配置' if c['dates_source'] == 'config' else '由FD23/FD24推导'})"

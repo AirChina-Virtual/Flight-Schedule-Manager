@@ -1,4 +1,4 @@
-# vCCA 全站设置（2026-11-26 12:31 UTC 由 migrate-config 从 season.toml 生成）。
+# vCCA 全局设置（2026-11-26 12:31 UTC 由 migrate-config 从 season.toml 生成）。
 # 只写与代码默认值（vcca/config.py DEFAULTS / Thresholds）不同的键；航季可在 season.toml 里覆盖。
 
 [vamsys]

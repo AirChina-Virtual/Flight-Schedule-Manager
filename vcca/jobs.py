@@ -36,7 +36,7 @@ COMMANDS = ("status", "fetch", "build", "export", "run", "test")
 #: option -> (kind, CLI flag); kind 'bool' adds the flag, 'list' adds flag + comma list, 'run' adds flag + run name
 OPTIONS: dict[str, dict[str, tuple[str, str]]] = {
     "status": {},
-    "fetch": {"deep": ("bool", "--deep"), "dry_run": ("bool", "--dry-run"), "search": ("bool", "--search"),
+    "fetch": {"deep": ("bool", "--deep"), "dry_run": ("bool", "--dry-run"), "search": ("bool", "--search"), "fleet_pages": ("bool", "--fleet-pages"),
               "flights": ("list", "--flights"), "regs": ("list", "--regs"), "boards": ("list", "--boards")},
     "build": {},
     "export": {"run": ("run", "--run")},

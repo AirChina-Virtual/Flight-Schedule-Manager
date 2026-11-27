@@ -118,7 +118,7 @@ class ConfigTest(unittest.TestCase):
         self.assertTrue(rows[("thresholds", "plan_attach")]["changed"])
         self.assertEqual(rows[("thresholds", "fr24_ac_min_share")]["source"], "site")
         self.assertFalse(rows[("thresholds", "fr24_ac_min_share")]["changed"])      # 0.10 is the default
-        self.assertEqual(rows[("vamsys", "workspace_id")]["source_label"], "全站")
+        self.assertEqual(rows[("vamsys", "workspace_id")]["source_label"], "全局")
         self.assertEqual(rows[("fetch", "rate_per_sec")]["source"], "default")
         self.assertEqual(rows[("season", "name")]["value"], "S")
         self.assertEqual(len(rows), sum(len(v) for v in C.default_values().values()))

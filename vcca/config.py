@@ -215,7 +215,7 @@ REMOVED_KEYS: dict[str, dict[str, str]] = {
     "vamsys": {"db_path": "VAMSYS 数据库固定为 $VCCA_HOME/vamsys/workspaces.db，请在网页数据页上传"},
     "fetch": {"cache_dir": "FR24 缓存固定为 $VCCA_HOME/cache/fr24_cache.db"},
 }
-SOURCE_LABELS = {"default": "默认", "site": "全站", "season": "航季"}
+SOURCE_LABELS = {"default": "默认", "site": "全局", "season": "航季"}
 
 
 Pair = tuple[int, int]
@@ -1166,11 +1166,11 @@ def migrate_config(old_file: str | Path, season_name: str | None = None) -> Migr
     settings = dict(sorted(settings.items(), key=lambda kv: order[kv[0]]))
     m = Migration(season_name=name, settings=settings, season=season, dropped=dropped)
     stamp = _dt.datetime.now(ut.UTC).strftime("%Y-%m-%d %H:%M UTC")
-    m.settings_text = dump_toml(settings, f"# vCCA 全站设置（{stamp} 由 migrate-config 从 {old_file.name} 生成）。\n"
+    m.settings_text = dump_toml(settings, f"# vCCA 全局设置（{stamp} 由 migrate-config 从 {old_file.name} 生成）。\n"
                                           "# 只写与代码默认值（vcca/config.py DEFAULTS / Thresholds）不同的键；"
                                           "航季可在 season.toml 里覆盖。")
     m.season_text = dump_toml(season, f"# vCCA 航季 {name}（{stamp} 由 migrate-config 生成）。只写本航季的设置；"
-                                      "全站设置见 $VCCA_HOME/settings.toml。")
+                                      "全局设置见 $VCCA_HOME/settings.toml。")
     return m
 
 

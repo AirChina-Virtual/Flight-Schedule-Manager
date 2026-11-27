@@ -180,7 +180,7 @@ sudo vcca compact-runs --write
 
 适用于用旧版部署文件安装的服务器（代码在 `/opt/vcca/fr24_work`，是 rsync 拷过去的，不是 git；
 航季文件夹直接放在 `/srv/vcca/<航季>/`；`/srv/vcca/Data/workspaces.db`；`vcca.env` 里有 `VCCA_PLAN_ROOT` 等路径变量）。
-新版的变化：代码改为 git clone 到 `/opt/vcca/app`；航季移到 `/srv/vcca/seasons/`；全站设置拆到 `/srv/vcca/settings.toml`；
+新版的变化：代码改为 git clone 到 `/opt/vcca/app`；航季移到 `/srv/vcca/seasons/`；全局设置拆到 `/srv/vcca/settings.toml`；
 数据库放在 `/srv/vcca/vamsys/`；`vcca.env` 只剩 FR24 账号。`rules/`、`cache/`、`state/`（含网页账号 `users.toml`）位置不变。
 
 **0. 先看清现状**（实际服务器可能和上面不完全一样，以看到的为准）：
@@ -210,7 +210,7 @@ sudo install -d -o vcca -g vcca -m 750 /srv/vcca/seasons /srv/vcca/vamsys
 sudo mv /srv/vcca/<航季> /srv/vcca/seasons/
 ```
 
-**4. 转换配置**：旧的 `season.toml` 一个文件包含全部设置，新版拆成全站 `settings.toml` + 精简的航季 `season.toml`。
+**4. 转换配置**：旧的 `season.toml` 一个文件包含全部设置，新版拆成全局 `settings.toml` + 精简的航季 `season.toml`。
 
 ```bash
 cd /srv/vcca/seasons/<航季>
@@ -223,7 +223,7 @@ sudo -u vcca env VCCA_HOME=/srv/vcca /opt/vcca/venv/bin/python /opt/vcca/app/vcc
     migrate-config --from /srv/vcca/seasons/<航季>/season.toml.old --name <航季> --write --force
 ```
 
-有多个航季时按从旧到新的顺序逐个执行：`--force` 会覆盖 `settings.toml`，所以最后执行的（最新的）航季的全站设置生效。
+有多个航季时按从旧到新的顺序逐个执行：`--force` 会覆盖 `settings.toml`，所以最后执行的（最新的）航季的全局设置生效。
 `[vamsys] db_path` 不再是配置项，会被自动去掉。
 
 **5. `workspaces.db`**：不要直接拷贝。服务启动后在网页**数据页**重新上传 `/srv/vcca/Data/workspaces.db`

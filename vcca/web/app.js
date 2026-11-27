@@ -438,14 +438,14 @@ function pageJobs(P,arg,tok){
   if(cmd==="fetch"){var s="";if(stats){var t=stats.targets_by_priority,keys=Object.keys(t),total=sum(t),bar=[["P0","从未抓过或失败","var(--red)"],["P1","结论未定","var(--gold)"],["P2","已稳定","var(--line)"]];
      s='<div class="muted small">目标 '+num(total)+" 个，其中 <b>"+num(stats.stale_targets)+'</b> 个到期待抓</div><div class="catbar">'+bar.filter(function(b){return t[b[0]];}).map(function(b){return '<i style="flex:'+t[b[0]]+' 1 0;background:'+b[2]+'"></i>';}).join("")+'</div><div class="prios small">'+
       bar.map(function(b){return '<span><i style="background:'+b[2]+'"></i>'+b[1]+' <b class="mono">'+num(t[b[0]]||0)+"</b></span>";}).join("")+keys.filter(function(k){return !/^P[012]$/.test(k);}).map(function(k){return "<span>"+esc(k)+" "+t[k]+"</span>";}).join("")+"</div>";}
-   return s+sw("dry_run","只预览要抓哪些目标","不联网，不消耗请求")+sw("deep","逐架查询整个机队","能发现计划外航班，耗时更长；平时按设置定期自动执行")+sw("search","按班号前缀搜索新航班","用于发现新开或改号的航班")+
+   return s+sw("dry_run","只预览要抓哪些目标","不联网，不消耗请求")+sw("deep","逐架查询整个机队","能发现计划外航班，耗时更长；平时按设置定期自动执行")+sw("fleet_pages","刷新航司机队名单","先从 FR24 机队页更新注册号名单；平时按设置定期自动更新")+sw("search","按班号前缀搜索新航班","用于发现新开或改号的航班")+
     "<details"+(opts.flights||opts.regs||opts.boards?" open":"")+"><summary>只抓指定目标</summary>"+field("flights","班号","CA1234, CA5678")+field("regs","飞机注册号","B-2091")+field("boards","机场起降看板（ICAO）","ZBAA")+"</details>";}
   if(cmd==="run")return sw("deep","逐架查询整个机队","耗时更长");
   if(cmd==="export")return '<label class="field"><span>计算结果</span><select class="in" data-o="run"><option value="">最新一次</option>'+runs.filter(function(r){return r.has_decisions;}).map(function(r){return '<option'+(opts.run===r.name?" selected":"")+">"+esc(r.name)+"</option>";}).join("")+"</select></label>";
   if(cmd==="test")return sw("verbose","详细输出");
   return "";
  }
- function allowed(cmd){var keys={fetch:["dry_run","deep","search","flights","regs","boards"],run:["deep"],export:["run"],test:["verbose"]}[cmd]||[],o={};keys.forEach(function(k){if(opts[k]!==undefined&&opts[k]!=="")o[k]=opts[k];});return o;}
+ function allowed(cmd){var keys={fetch:["dry_run","deep","fleet_pages","search","flights","regs","boards"],run:["deep"],export:["run"],test:["verbose"]}[cmd]||[],o={};keys.forEach(function(k){if(opts[k]!==undefined&&opts[k]!=="")o[k]=opts[k];});return o;}
  function startLabel(){return sel==="fetch"?(opts.dry_run?"开始预览":"开始抓取"):"开始";}
  function drawCmds(){
   var busy=!!running();
