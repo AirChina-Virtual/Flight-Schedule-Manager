@@ -190,7 +190,7 @@ def audit_fleets(cfg: "Config", current: Iterable[str], rec: FleetRecommendation
 
 
 def fleet_usage(cfg: "Config", vamsys: "VamsysSnapshot", decisions: Iterable["Decision"]) -> list[dict]:
-    """xlsx sheet 8: per VAMSYS fleet (all 37) -> {'fleet_id','type_code','kind','aircraft','routes_now',
+    """Result report audit: per VAMSYS fleet -> {'fleet_id','type_code','kind','aircraft','routes_now',
     'routes_after','in_rules': bool, 'note'}."""
     fr = cfg.fleet_rules
     ac_cnt = Counter(a.fleet_id for a in vamsys.aircraft)

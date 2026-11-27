@@ -171,7 +171,7 @@ function drawTable(){
  var nGap=ROWS.filter(function(r){return r.gap;}).length;
  VIEW.innerHTML='<div class="vr-bar"><label class="vr-search">'+icon("search","muted")+'<input type="search" data-r="q" aria-label="搜索" placeholder="呼号、航班号、机场或城市" value="'+esc(st.q)+'"><span class="kbd">/</span></label>'+
   select("op","航司")+select("ev","证据",EV)+select("conf","置信度",CONF)+
-  (nGap||st.gap?'<button type="button" class="chip" data-t="gap" aria-pressed="'+!!st.gap+'" title="去回程缺一段的航线">去回程缺失 <span class="n">'+nGap+"</span></button>":"")+
+  '<button type="button" class="chip" data-t="gap" aria-pressed="'+!!st.gap+'" title="计划里去程或回程缺一段的航线">去回程缺失 <span class="n">'+nGap+"</span></button>"+
   '<button type="button" class="chip" data-t="chg" aria-pressed="'+!!st.chg+'">只看有变更</button>'+
   '<span class="sp"></span><span class="muted small" data-r="cnt"></span>'+
   '<button type="button" class="btn sm" data-act="cols" aria-haspopup="true">显示列</button>'+
@@ -431,9 +431,22 @@ function drawOverview(){
  h.push(section("去向核账",dl([["结果",S.closure_ok?'<span class="pill ok">通过</span>':'<span class="pill bad">不平</span>'],["已决 / 应有",esc(c.decided)+" / "+esc(c.expected)],["重复去向",esc(c.duplicates.join(", ")||"无")]])));
  h.push(section("CSV 文件（按导入顺序）",D.csv.length?'<div class="pad">'+D.csv.map(function(x){return '<div class="mono">'+fileLink(x.name)+"</div>";}).join("")+"</div>":'<div class="pad muted">无需导入的变更</div>'));
  h.push(section("人工复核标记",grid(["标记","条数"],Object.keys(S.review_flags).map(function(k){return ['<span class="mono">'+esc(k)+"</span>",S.review_flags[k]];}))));
+ audit(h);
  var names=Object.keys(M.thresholds||{});Object.keys(M.threshold_hits||{}).forEach(function(k){if(names.indexOf(k)<0)names.push(k);});
  h.push(section("阈值与命中",grid(["阈值","取值","命中航线"],names.map(function(k){var t=M.thresholds[k];return ['<span class="mono">'+esc(k)+"</span>",'<span class="mono">'+esc(t==null?"":JSON.stringify(t))+"</span>",esc(M.threshold_hits[k]==null?"":M.threshold_hits[k])];}))));
  VIEW.innerHTML=h.join("");
+}
+
+/* fleet use before / after, airports without a grade, airports missing from VAMSYS */
+function audit(h){
+ var A=D.audit;if(!A)return;
+ function mono(x){return '<span class="mono">'+esc(x)+"</span>";}
+ function routes(e){return e.routes.map(esc).join("；")+(e.more?" … 另 "+e.more+" 条":"");}
+ if(A.fleets)h.push(section("机队使用情况（"+A.fleets.length+" 个 VAMSYS 机队）",grid(["机队 ID","机型","类别","飞机数","现航线数","执行后","规则内","备注"],A.fleets.map(function(f){
+  return [mono(f.fleet_id),mono(f.type_code),esc(f.kind),f.aircraft,f.routes_now,f.routes_after===f.routes_now?f.routes_after:'<span class="pill warn">'+f.routes_after+"</span>",f.in_rules?"是":"否",esc(f.note)];}))));
+ if(A.unrated)h.push(section("未定级机场（"+A.unrated.length+" 个，机队暂按 4C 窄体池）",grid(["机场","名称","航线数","涉及航线"],A.unrated.map(function(e){return [mono(e.icao),esc(city(e.icao)),e.n,routes(e)];}))));
+ h.push(section("VAMSYS 缺场（"+A.missing.length+"）",grid(["机场","名称","航线数","涉及航线","CSV","待确认"],A.missing.map(function(e){
+  return [mono(e.icao),e.unlisted?'<span class="pill warn">未列入新增</span>':esc(e.name||city(e.icao)),e.n,routes(e),esc(e.csv),e.rv?"是":""];}))));
 }
 
 go(st.tab);

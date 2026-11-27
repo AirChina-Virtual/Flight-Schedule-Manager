@@ -123,6 +123,7 @@ background:var(--panel);flex:1 1 260px;max-width:420px;min-width:0}
 .vr-tbl tbody tr:hover{background:var(--head)}
 .vr-tbl tbody tr.sel{background:var(--sel)}
 .vr-tbl tr.sel td:first-child{box-shadow:inset 3px 0 0 var(--red)}
+.vr-tbl th,.vr-tbl td{padding-left:9px;padding-right:9px}
 .vr-tbl td{padding-top:6px;padding-bottom:6px;line-height:1.4}
 .vr-tbl.dense td{padding-top:2px;padding-bottom:2px}
 .vr-tbl.dense .sub{display:none}

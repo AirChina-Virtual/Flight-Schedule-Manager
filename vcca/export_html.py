@@ -9,7 +9,8 @@ The decisions are embedded as one JSON blob and rendered client-side (incrementa
 Light / dark follow ``prefers-color-scheme``; a header button overrides it.
 
 Besides the rows the payload has ``airports`` (display names of the airports used: the Chinese comment in
-rules/airport_grades.toml, else the VAMSYS name) and per row the short review note (``rn``, dropped weekdays ``dd``).
+rules/airport_grades.toml, else the VAMSYS name), ``audit`` (fleet use and airport problems, summary tab) and per row
+the short review note (``rn``, dropped weekdays ``dd``) and the missing-rotation-leg flag (``gap``).
 
 Run folder files (``write_report_files``, written by ``export`` or on first view in the web app): ``report.json.gz``
 = the payload with the table rows only (what the result page loads) and ``report_detail.json.gz`` = the per-row
@@ -25,11 +26,12 @@ import os
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
 
 from . import export_csv as XC
 from . import report_summary as RS
 from .config import decisions_file, layout
+from .fleets import fleet_usage
 from .models import (CATEGORY_ZH, CSV_FILE, Decision, DecisionCategory, ReasonCode, RunMeta, load_decisions,
                      write_json_gz)
 from .util_time import days_to_fd3, ts_utc_date
@@ -42,7 +44,11 @@ HTML_NAME = "report.html"
 REPORT_FILE = "report.json.gz"                 # payload without the per-row detail
 DETAIL_FILE = "report_detail.json.gz"          # [detail of row i, ...]
 #: bump when the payload changes: older report files are then rewritten on first view
-REPORT_VERSION = 2
+REPORT_VERSION = 3
+
+#: reasons of the "去回程缺失" filter (a rotation with one leg missing from the plan)
+ROTATION_CODES = (ReasonCode.ROTATION_GAP_LEG, ReasonCode.HOLD_ROTATION_GAP_BLIND)
+AUDIT_ROUTES_SHOWN = 12
 
 #: review flag -> short note shown in the result table
 REVIEW_NOTE = {
@@ -216,6 +222,8 @@ def _row(i: int, d: Decision, fleet_label, csv_target: str) -> tuple[dict[str, A
         r["rn"], days = _review_notes(d)
         if days:
             r["dd"] = days
+    if RS.has_reason(d, *ROTATION_CODES):
+        r["gap"] = 1
     tgt = _tgt(t, fleet_label)
     cur: Any = _tgt(d.current, fleet_label) if d.current is not None else None
     if cur == tgt:
@@ -231,6 +239,52 @@ def _row(i: int, d: Decision, fleet_label, csv_target: str) -> tuple[dict[str, A
         "det": {k: v for k, v in det.items() if k not in ("plan_dep", "plan_arr", "plan_days")},
     }
     return r, x
+
+
+def fleet_airport_audit(decisions: Sequence[Decision], cfg: "Config | None", vamsys: "VamsysSnapshot | None",
+                        csv_target: Callable[[Decision], str]) -> dict[str, Any]:
+    """Fleet and airport audit shown on the report's summary tab:
+      fleets    every VAMSYS fleet with aircraft, routes now / after the decisions (None without VAMSYS + config)
+      unrated   airports of kept or new routes without a grade in airport_grades.toml (None without config)
+      missing   airports not in VAMSYS: the AIRPORT_ADD decisions, then any other airport a target still points at
+    Route lists are cut to the first ``AUDIT_ROUTES_SHOWN`` (``n`` is the full count)."""
+    retire = {DecisionCategory.RETIRE, DecisionCategory.RETIRE_REDUNDANT, DecisionCategory.RETIRE_DEFERRED}
+    live = [d for d in decisions
+            if d.category not in retire and d.category != DecisionCategory.AIRPORT_ADD and d.target.dest]
+
+    def entry(icao: str, routes: list[str], **kw: Any) -> dict[str, Any]:
+        uniq = sorted(set(routes))
+        return {"icao": icao, "n": len(routes), "routes": uniq[:AUDIT_ROUTES_SHOWN],
+                "more": max(0, len(uniq) - AUDIT_ROUTES_SHOWN), **kw}
+
+    def by_airport(items: Sequence[Decision], label: Callable[[Decision], str], keep: Callable[[str], bool]):
+        out: dict[str, list[str]] = {}
+        for d in items:
+            for a in (d.target.orig, d.target.dest):
+                if a and keep(a):
+                    out.setdefault(a, []).append(label(d))
+        return sorted(out.items())
+
+    fleets = unrated = None
+    if cfg is not None and vamsys is not None:
+        fleets = fleet_usage(cfg, vamsys, decisions)
+    if cfg is not None:
+        rated = cfg.airport_rules.is_rated
+        unrated = [entry(a, routes) for a, routes in
+                   by_airport(live, lambda d: RS.route_label(d.target), lambda a: not rated(a))]
+    adds = [d for d in decisions if d.category == DecisionCategory.AIRPORT_ADD]
+    deps: dict[str, list[str]] = {}
+    for d in decisions:
+        for a in d.depends_on_airports:
+            deps.setdefault(a, []).append(RS.route_label(d.target))
+    missing = [entry(d.target.orig, deps.get(d.target.orig, []), name=(d.details or {}).get("name", ""),
+                     csv=csv_target(d), rv=int(d.needs_review)) for d in adds]
+    if vamsys is not None:
+        added = {d.target.orig for d in adds}
+        missing += [entry(a, routes, name="", csv="", rv=0, unlisted=1) for a, routes in by_airport(
+            live, lambda d: f"{RS.route_label(d.target)}（{RS.category_zh(str(d.category))}）",
+            lambda a: a not in added and not vamsys.has_airport(a))]
+    return {"fleets": fleets, "unrated": unrated, "missing": missing}
 
 
 def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | None" = None, *,
@@ -262,6 +316,7 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
                      "rv": sum(1 for d in decisions if str(d.category) == c and d.needs_review)})
     summary = RS.summarize(meta, decisions, csv_counts=csv_plan.counts, warnings=csv_plan.warnings, vamsys=vamsys)
     codes = {a for d in decisions for a in (d.target.orig, d.target.dest) if a}
+    audit = fleet_airport_audit(decisions, cfg, vamsys, csv_target)
     payload: dict[str, Any] = {
         "v": REPORT_VERSION,                      # first key: report_files_fresh reads it from the file's start
         "meta": meta.to_dict(),
@@ -273,6 +328,7 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
         "csv": [{"key": k, "name": XC.csv_filename(k, n), "n": n} for k, n in csv_plan.counts.items()],
         "cats": cats,
         "airports": airport_names(codes, cfg, vamsys),
+        "audit": audit,
         "rows": [],
         # calendar frame of the per-day FR24 grid: season dates + last day with FR24 data (UTC)
         "cal_range": {"start": meta.season_start, "end": meta.season_end,

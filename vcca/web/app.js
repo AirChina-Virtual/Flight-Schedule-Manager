@@ -689,7 +689,7 @@ var CFG_FORM=[
   ["fetch","ttl_uncertain_h","不确定航班重抓间隔","int","结论未定的目标（P1）","小时"],
   ["fetch","ttl_stable_h","稳定航班重抓间隔","int","已稳定的目标（P2）","小时"],
   ["fetch","deep_scan_every_days","全机队注册号扫描间隔","int","","天"],
-  ["fetch","fleet_page_every_days","机队页名单更新间隔","int","从 FR24 航司机队页读取注册号名单","天"],
+  ["fetch","fleet_page_every_days","机队页面刷新间隔","int","每隔这么多天从 FR24 航司机队页更新注册号名单（全机队扫描时立即更新）","天"],
   ["fetch","reg_drop_after_days","注册号移出期限","int","这么多天未出现即移出目标","天"],
   ["fetch","max_consecutive_failures","连续失败上限","int","达到后停止抓取","次"]]},
  {id:"thresholds",t:"阈值",fold:true,note:"成对的值是 起飞/落地 容差（分钟）。修改前可在结果页「汇总」查看各阈值的命中数。",f:[

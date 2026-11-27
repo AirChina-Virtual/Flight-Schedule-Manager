@@ -1,5 +1,6 @@
 """export_xlsx sheets / row counts, export_html generation + diff_runs, report_summary."""
 
+import copy
 import json
 import os
 import re
@@ -161,6 +162,46 @@ class TestHtml(unittest.TestCase):
         self.assertEqual(names["ZBAA"], "北京首都")                  # the comment in rules/airport_grades.toml
         self.assertTrue(set(names) <= {a for d in ds for a in (d.target.orig, d.target.dest)})
         self.assertEqual(H.airport_names({"ZBAA", "QQQQ"}), {})     # no config, no VAMSYS: unnamed airports left out
+
+    def test_rotation_gap_flag(self):
+        meta, ds, vs = W.world()
+        rows = H.build_payload(meta, ds, S.cfg(), vamsys=vs)["rows"]
+        gaps = [r for r in rows if r.get("gap")]
+        self.assertEqual({str(x.code) for r in gaps for x in ds[r["i"]].reasons if "ROTATION_GAP" in str(x.code)},
+                         {"ROTATION_GAP_LEG", "HOLD_ROTATION_GAP_BLIND"})
+        self.assertEqual(len(gaps), 2)
+        self.assertTrue(all(r.get("gap") is None for r in rows if r not in gaps))
+
+    def test_fleet_and_airport_audit(self):
+        meta, ds, vs = W.world()
+        audit = H.build_payload(meta, ds, S.cfg(), vamsys=vs)["audit"]
+        self.assertEqual(sorted(f["fleet_id"] for f in audit["fleets"]), sorted(vs.fleets))
+        self.assertEqual(set(audit["fleets"][0]), {"fleet_id", "type_code", "kind", "aircraft", "routes_now",
+                                                   "routes_after", "in_rules", "note"})
+        missing = {e["icao"]: e for e in audit["missing"]}
+        self.assertEqual(missing["ZBAL"]["name"], "BAYANHOT")              # the AIRPORT_ADD decision
+        self.assertEqual(missing["ZBAL"]["csv"], "01_airports_add_待复核"
+                         if next(d for d in ds if d.category == "AIRPORT_ADD").needs_review else "01_airports_add")
+        self.assertEqual((missing["ZBAL"]["n"], len(missing["ZBAL"]["routes"])), (1, 1))
+        for e in audit["unrated"]:
+            self.assertFalse(S.cfg().airport_rules.is_rated(e["icao"]))
+        # without VAMSYS (fleet labels unavailable) or without a config the parts that need it are left out
+        self.assertIsNone(H.build_payload(meta, ds, S.cfg())["audit"]["fleets"])
+        bare = H.build_payload(meta, ds)["audit"]
+        self.assertEqual((bare["fleets"], bare["unrated"]), (None, None))
+        self.assertEqual([e["icao"] for e in bare["missing"]], ["ZBAL"])
+
+    def test_audit_route_list_is_cut(self):
+        meta, ds, _ = W.world()
+        new = next(d for d in ds if d.depends_on_airports)
+        extra = []
+        for i in range(H.AUDIT_ROUTES_SHOWN + 3):
+            d = copy.deepcopy(new)
+            d.target.callsign = f"CCA{3000 + i}"
+            extra.append(d)
+        e = H.build_payload(meta, ds + extra)["audit"]["missing"][0]
+        self.assertEqual(len(e["routes"]), H.AUDIT_ROUTES_SHOWN)
+        self.assertEqual((e["n"], e["more"]), (H.AUDIT_ROUTES_SHOWN + 4, 4))
 
     def test_old_report_files_are_stale(self):
         meta, ds, _ = W.world()
