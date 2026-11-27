@@ -635,6 +635,7 @@ function pageData(P,arg,tok){
    if(st){$("#scv").textContent=num(st.rows)+" 条";$("#scs").textContent=st.stale_targets?num(st.stale_targets)+" 个目标待更新":"无到期目标";
     $("#ccontent").textContent=num(st.rows)+" 条记录 · 目标 "+num(sum(st.targets_by_priority))+" 个 · 最后抓取 "+(st.last_fetch_fmt||"无");}},function(){});
   var SKIP=["ok","next","config","backup","path","name","workspaces","selected","configured","needs_selection","dropped_tables"];
+  var KEY={rows:"行数",sheets:"工作表",size:"大小",workspace_name:"工作区",revision:"revision",storage_revision:"StorageRevision",routes:"航线",targets:"目标"};
   var targets={db:{what:"VAMSYS 数据库",url:function(){return "api/upload/vamsys?"+sq();}},xls:{what:"计划文件",url:function(){return "api/upload/plan?"+sq({add:$("#fadd").checked?"1":""});}},cache:{what:"FR24 缓存",url:function(){return "api/upload/fr24cache?"+sq();}}};
   function send(id,file){var t=targets[id],R_=$('[data-up="'+id+'"]',P);if(!file||busy)return;
    if(file.size>d.max_upload_mb*1048576){toast("上传失败",{kind:"bad",text:"文件 "+fmtSize(file.size)+"，超过 "+d.max_upload_mb+" MB 上限；原文件未改动"});return;}
@@ -643,7 +644,7 @@ function pageData(P,arg,tok){
     var up=upload(t.url(),file,function(p){var pc=(p*100).toFixed(0)+"%",b=R_.querySelector(".bar i");if(!b)return;b.style.width=pc;R_.querySelector('[data-r="pc"]').textContent=pc;if(p>=1){R_.querySelector('[data-r="ph"]').textContent="正在校验…";R_.querySelector("button").hidden=true;}});
     R_.querySelector("button").onclick=up.abort;
     up.done.then(function(r){
-     S.flash=note("ok","<b>"+t.what+"已更新</b>"+(r.backup?"（旧文件备份为 "+esc(r.backup)+"）":"")+"<br>"+esc(Object.keys(r).filter(function(k){return SKIP.indexOf(k)<0;}).map(function(k){return k+": "+(Array.isArray(r[k])?r[k].join(","):r[k]);}).join(" · "))+
+     S.flash=note("ok","<b>"+t.what+"已更新</b>"+(r.backup?"（旧文件备份为 "+esc(r.backup)+"）":"")+"<br>"+esc(Object.keys(r).filter(function(k){return SKIP.indexOf(k)<0&&r[k]!=null;}).map(function(k){return (KEY[k]||k)+" "+(k==="size"?fmtSize(r[k]):Array.isArray(r[k])?r[k].join(", "):typeof r[k]==="object"?JSON.stringify(r[k]):r[k]);}).join(" · "))+
       (r.dropped_tables&&r.dropped_tables.length?"<br>未保存的表："+esc(r.dropped_tables.join(", ")):"")+"<br><b>"+esc(r.next||"")+"</b>")+
       (r.config&&r.config.ok===false?note("warn","计划文件列表未更新："+errList(r.config.errors)):"");
      toast("上传完成",{text:file.name});S.status=null;if(alive(tok))route(true);

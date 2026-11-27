@@ -375,6 +375,9 @@ class TestConfigEditing(WebTestCase):
 
     def test_save_conflict_failure_success_and_restore(self):
         f = self.get_file()
+        # the file version goes to the browser as a string: as a number, JavaScript would round the nanoseconds
+        self.assertIsInstance(f["mtime_ns"], str)
+        self.assertEqual(int(f["mtime_ns"]), self.path.stat().st_mtime_ns)
         st, d = self.authed("POST", "/api/config/save", {"season": SEASON, "key": "season", "text": SEASON_TOML,
                                                           "mtime_ns": 123})
         self.assertEqual((st, d["stage"]), (409, "conflict"))

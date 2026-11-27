@@ -327,6 +327,12 @@ def _safe_child(base: Path, name: str) -> Path:
     return p
 
 
+def _mtime_tag(ns: Any) -> str | None:
+    """File version handed to the client for conflict checks. A string: nanosecond times are beyond JavaScript's exact
+    integers, so a number would come back rounded and every save would look like a conflict."""
+    return None if ns is None else str(ns)
+
+
 def _file_meta(p: Path) -> dict[str, Any]:
     if not p.is_file():
         return {"name": p.name, "path": str(p), "exists": False}
@@ -607,7 +613,7 @@ class App:
         dst.mkdir(parents=True, exist_ok=True)
         (dst / C.SEASON_FILE).write_text(text, encoding="utf-8")
         return json_response({"ok": True, "season": name,
-                              "next": "上传本季 CAAC 计划 .xls，并在设置页修改 [season] 的 name / 日期"})
+                              "next": "上传本季 CAAC 计划，然后在设置页填写名称与日期"})
 
     def h_status(self, req: Request) -> Response:
         sdir = self._season_dir(req.query.get("season"))
@@ -971,7 +977,7 @@ class App:
                 mtime_ns = path.stat().st_mtime_ns
             except OSError:
                 text, mtime_ns = "", None
-            files.append({"key": key, "label": label, "path": str(path), "text": text, "mtime_ns": mtime_ns,
+            files.append({"key": key, "label": label, "path": str(path), "text": text, "mtime_ns": _mtime_tag(mtime_ns),
                           "history": self._history(hist, path.stem)})
         try:
             effective = C.effective_values(sdir)
@@ -1046,8 +1052,8 @@ class App:
                     cur[k] = path.stat().st_mtime_ns
                 except OSError:
                     cur[k] = None
-            if any(items[k][1] != cur[k] for k in items):
-                return 409, {"ok": False, "stage": "conflict", "mtimes": cur,
+            if any(_mtime_tag(items[k][1]) != _mtime_tag(cur[k]) for k in items):
+                return 409, {"ok": False, "stage": "conflict", "mtimes": {k: _mtime_tag(v) for k, v in cur.items()},
                              "errors": ["文件在你打开之后被修改过（其他人或其他程序），请重新加载后再改"]}
             status, res = self._validate_many(sdir, {paths[k][0]: items[k][0] for k in items})
             if not res["ok"]:
@@ -1079,7 +1085,7 @@ class App:
                 return 422, {"ok": False, "stage": "config", "errors": [f"保存后校验失败，已还原: {e}"]}
             self._invalidate_status()
             res.update(saved=True, backups=backups,
-                       mtimes={k: paths[k][0].stat().st_mtime_ns for k in items})
+                       mtimes={k: _mtime_tag(paths[k][0].stat().st_mtime_ns) for k in items})
             return 200, res
 
     @staticmethod
@@ -1357,8 +1363,8 @@ class App:
                 self._drop_side_files(tmp)
             backup = self._install(slim, target, VAMSYS_BACKUPS_KEPT)
             self._invalidate_status()
-        nxt = ("数据已更新，建议运行 build（或 run）重新计算" if not info["needs_selection"]
-               else "数据已更新。请在下面选择工作区并保存，然后运行 build")
+        nxt = ("请运行计算，核对结果" if not info["needs_selection"]
+               else "请先选择工作区并保存，然后运行计算")
         return json_response({"ok": True, "path": str(target), "backup": backup.name if backup else None,
                               "size": target.stat().st_size, **info, "next": nxt})
 
@@ -1425,7 +1431,7 @@ class App:
             backup = self._install(tmp, target, CACHE_BACKUPS_KEPT)
             self._invalidate_status()
         return json_response({"ok": True, "path": str(target), "backup": backup.name if backup else None, **info,
-                              "next": "FR24 缓存已替换，建议运行 build 重新计算"})
+                              "next": "请运行计算"})
 
     def h_upload_plan(self, req: Request) -> Response:
         self._require_idle()
@@ -1459,7 +1465,7 @@ class App:
             if add:
                 res["config"] = self._add_plan_file(sdir, name)
             self._invalidate_status()
-        res["next"] = "计划已更新，建议运行 build（或 run）重新计算"
+        res["next"] = "请运行计算"
         return json_response(res)
 
     @staticmethod
