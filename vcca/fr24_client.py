@@ -7,6 +7,11 @@ Ported from the former standalone scripts (removed; see git history): fr24_auth.
 fetch_flight_histories.py (flight/list.json by flight or reg, ``parse_item`` row shape), fetch_airports.py (airport
 boards, ``extract_row``), fetch_search_index.py (search index).
 
+Data pages (HTML, public; requested through the shared session, so a login's cookies go along): the airline listing
+``/data/airlines`` (ICAO -> page slug: 'ca-cca', or just 'cao' for airlines without IATA code) and the fleet page
+``/data/airlines/<slug>/fleet`` (registrations + type codes). Both keep their data as JSON in the ``data-page``
+attribute of the root element; that JSON is read, not the rendered markup.
+
 Credentials: ``config.fr24_credentials`` (account saved on the web config page, else FR24_USER / FR24_PASSWORD). Session cache:
 ``$VCCA_HOME/state/fr24_session.json`` (``default_session_cache_path()``), 6 hours.
 
@@ -18,14 +23,17 @@ Normalised row shape (``FlightRow``; identical keys to legacy flight_histories.j
   ``status_live`` bool or None.
 
 Error policy: HTTP 429 -> ``FR24RateLimited`` (caller halves its rate and backs off); 401/403 -> the client
-re-logs in ONCE then raises ``FR24AuthError``; anything else -> ``FR24Error``. Never log credential values,
-tokens or cookies (error messages carry the query and HTTP status only).
+re-logs in ONCE then raises ``FR24AuthError``; anything else -> ``FR24Error``. Data pages never re-log in (a
+blocked page must not cost the API session) and raise ``FR24ParseError`` when they cannot be read. Never log
+credential values, tokens or cookies (error messages carry the query and HTTP status only).
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +61,11 @@ _TS_KEYS = ("sched_dep", "sched_arr", "real_dep", "real_arr")
 SESSION_CACHE_FILE = "fr24_session.json"
 SESSION_MAX_AGE_S = 6 * 3600
 _ALLOWED_CODES = [400, 401, 403, 404, 429, 500, 502, 503, 504]
+#: a fleet list with fewer registrations than this share of the page's own total is a cut-off list, not the fleet
+FLEET_MIN_COMPLETE = 0.9
+_DATA_PAGE_RE = re.compile(rb'\bdata-page="([^"]*)"')
+_AIRLINE_PATH_RE = re.compile(r"/data/airlines/([a-z0-9]+(?:-[a-z0-9]+)*)/?$")
+_REG_RE = re.compile(r"[A-Z0-9][A-Z0-9-]{2,9}")
 
 
 class FR24Error(Exception):
@@ -73,6 +86,10 @@ class FR24RateLimited(FR24Error):
     def __init__(self, message: str, retry_after: float | None = None):
         super().__init__(message, 429)
         self.retry_after = retry_after
+
+
+class FR24ParseError(FR24Error):
+    """A data page that cannot be read: layout change, login wall, block page, wrong airline or a cut-off list."""
 
 
 @dataclass(slots=True)
@@ -206,6 +223,72 @@ def normalize_board_item(airport_icao: str, direction: str, item: dict[str, Any]
     if not row["dest_icao"] and direction == "arrival":
         row["dest_icao"] = _code(airport_icao)
     return row
+
+
+# ------------------------------------------------------------------ data pages ---------------------------------------
+def page_props(body: bytes) -> dict[str, Any]:
+    """``props`` of a FR24 data page (the JSON in the ``data-page`` attribute). Only that attribute is decoded;
+    the markup around it (megabytes) is never parsed."""
+    m = _DATA_PAGE_RE.search(body)
+    if not m:
+        raise FR24ParseError("页面里没有 data-page 数据（页面结构变化、登录墙或拦截页）")
+    try:
+        page = json.loads(html.unescape(m.group(1).decode("utf-8", "replace")))
+    except ValueError:
+        raise FR24ParseError("data-page 不是合法 JSON") from None
+    props = page.get("props") if isinstance(page, dict) else None
+    if not isinstance(props, dict):
+        raise FR24ParseError("data-page 里没有 props")
+    return props
+
+
+def parse_airline_directory(body: bytes) -> dict[str, str]:
+    """Airline listing page -> {ICAO: page slug}. Of two entries with one ICAO, the one with more aircraft wins."""
+    rows = page_props(body).get("airlines")
+    if not isinstance(rows, list):
+        raise FR24ParseError("航司列表页里没有 airlines 列表")
+    best: dict[str, tuple[int, str]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        icao = _code(r.get("icao"))
+        m = _AIRLINE_PATH_RE.search(str(r.get("url") or ""))
+        if not icao or not m:
+            continue
+        n = r.get("aircraft") if isinstance(r.get("aircraft"), int) else 0
+        if icao not in best or n > best[icao][0]:
+            best[icao] = (n, m.group(1))
+    if not best:
+        raise FR24ParseError("航司列表页里没有可识别的航司")
+    return {icao: slug for icao, (_, slug) in best.items()}
+
+
+def parse_fleet_page(body: bytes, icao: str) -> dict[str, str]:
+    """Fleet page of operator ``icao`` -> {registration: aircraft type code ('' when absent)}."""
+    props = page_props(body)
+    airline, fleet = props.get("airline"), props.get("fleet")
+    families = fleet.get("families") if isinstance(fleet, dict) else None
+    if not isinstance(families, list):
+        raise FR24ParseError("页面里没有机队列表")
+    got = _code(airline.get("icao")) if isinstance(airline, dict) else ""
+    if got != _code(icao):
+        raise FR24ParseError(f"页面属于 {got or '未知航司'}，不是 {_code(icao)}")
+    out: dict[str, str] = {}
+    for fam in families:
+        if not isinstance(fam, dict) or not isinstance(fam.get("aircraft"), list):
+            continue
+        for ac in fam["aircraft"]:
+            if not isinstance(ac, dict):
+                continue
+            reg = _code(ac.get("registration"))
+            if _REG_RE.fullmatch(reg):
+                out.setdefault(reg, _code(ac.get("typeCode") or fam.get("code")))
+    if not out:
+        raise FR24ParseError("机队列表里没有注册号")
+    total = fleet.get("total")
+    if isinstance(total, int) and len(out) < total * FLEET_MIN_COMPLETE:
+        raise FR24ParseError(f"机队列表不完整（{len(out)}/{total}）")
+    return out
 
 
 def _retry_after(resp: Any) -> float | None:
@@ -377,6 +460,37 @@ class FR24Client:
             except Exception as e:  # noqa: BLE001
                 raise FR24Error(f"{what}: 响应不是 JSON ({type(e).__name__})", sc) from None
             return sc, data
+
+    # ---- data pages (HTML)
+    def _get_page(self, url: str, what: str) -> bytes:
+        """One data page through the shared session (cookies of the login, if any; no API token)."""
+        self.requests_sent += 1
+        try:
+            resp = self._lib_client.request(url, headers=self._Core.html_headers,
+                                            allowed_error_codes=_ALLOWED_CODES, timeout=self.timeout)
+            sc = resp.get_status_code()
+            body = resp.get_content() if sc == 200 else None
+        except Exception as e:  # noqa: BLE001 - CloudflareError / network / HTTPError / bad body
+            sc = _status_of_exc(e)
+            if sc == 429:
+                raise FR24RateLimited(f"{what}: HTTP 429") from None
+            raise FR24Error(f"{what}: {_safe_err(e)}", sc) from None
+        if sc == 429:
+            raise FR24RateLimited(f"{what}: HTTP 429", _retry_after(resp))
+        if sc != 200:
+            raise FR24Error(f"{what}: HTTP {sc}", sc)
+        if not isinstance(body, bytes):
+            raise FR24ParseError(f"{what}: 返回的不是网页", sc)
+        return body
+
+    def airline_directory(self) -> dict[str, str]:
+        """{ICAO: slug} of every airline FR24 lists (one request; the caller caches the slugs it needs)."""
+        return parse_airline_directory(self._get_page(self._Core.airlines_data_url, "airline listing"))
+
+    def fleet_page(self, slug: str, icao: str) -> dict[str, str]:
+        """{registration: type code} from the fleet page of airline ``slug``, which must belong to ``icao``."""
+        url = f"{self._Core.airlines_data_url}/{slug}/fleet"
+        return parse_fleet_page(self._get_page(url, f"fleet page {slug}"), icao)
 
     # ---- endpoints
     def flight_list(self, query: str, kind: QueryKind = "flight", *, page: int = 1, limit: int = 100) -> FetchResult:
