@@ -146,7 +146,7 @@ VAMSYS 里已经设了 End Date 的航线视为"停用中"，不重复停用；�
 - **幂等**：把本次决定套用到 VAMSYS 后再算一次，应当没有任何变化。所以导入 CSV、上传新库后再跑，只会剩下真正的新变化。
 - **CSV 自检**：导出前检查列名、ID、时刻格式、星期拼写、机队 ID 是否存在，有问题就不写 CSV。
 - **人工复核**：删星期、未定级机场、机队回退等不确定的判断都标 `needs_review`，集中在 xlsx 的"9 人工复核"表和单独的 `_待复核` CSV。
-- **阈值可调**：上面所有数字都在 `settings.toml` 的 `[thresholds]` 里（网页"配置 → 生效值"可查），报告里统计每条阈值影响了多少航线。
+- **阈值可调**：上面所有数字都在 `settings.toml` 的 `[thresholds]` 里（网页"设置 → 全部生效值"可查），报告里统计每条阈值影响了多少航线。
 
 ## 2. 目录布局
 
@@ -155,7 +155,7 @@ VAMSYS 里已经设了 End Date 的航线视为"停用中"，不重复停用；�
 ```
 /opt/vcca/app        代码（本仓库）            /opt/vcca/venv   Python ≥ 3.11 虚拟环境
 $VCCA_HOME/          （= /srv/vcca）
-  settings.toml                    全站设置（只写与默认值不同的键）
+  settings.toml                    全局设置（只写与默认值不同的键）
   seasons/<航季>/                  season.toml（可选，本季设置与覆盖）+ CAAC .xls + output/<运行>/
   vamsys/workspaces.db             VAMSYS 数据（网页上传，自动精简；备份 workspaces.<时间>.db 保留 5 份）
   rules/airport_grades.toml        机场飞行区等级、高原/机位排除
@@ -172,7 +172,7 @@ $VCCA_HOME/          （= /srv/vcca）
 
 ## 3. 配置
 
-合并顺序（逐键）：**代码默认值**（`vcca/config.py` 的 `DEFAULTS` / `Thresholds`）→ **`settings.toml`**（全站）→ **`season.toml`**（本航季）。
+合并顺序（逐键）：**代码默认值**（`vcca/config.py` 的 `DEFAULTS` / `Thresholds`）→ **`settings.toml`**（全局）→ **`season.toml`**（本航季）。
 
 | 文件 | 内容 |
 |---|---|
@@ -180,7 +180,7 @@ $VCCA_HOME/          （= /srv/vcca）
 | `seasons/<航季>/season.toml` | `[season]`：`name`、`start_date` / `end_date`（可省略，取计划 FD23/FD24 众数）、`plan_files`、`plan_groups`、`plan_tz_offset_min`；也可写上面任一节的同名键，只对本航季覆盖 |
 
 - 不再是配置项（旧文件里有会警告并忽略）：`[vamsys] db_path`（固定 `$VCCA_HOME/vamsys/workspaces.db`）、`[fetch] cache_dir`（固定 `$VCCA_HOME/cache`）。
-- 网页"配置"页可编辑 `settings.toml`、`season.toml` 和两个规则文件（先校验再保存、自动备份、可恢复历史版本），"生效值"页列出每个键的最终值和来源（默认 / 全站 / 航季），与默认不同的高亮。
+- 网页"设置"页用表单或 TOML 编辑 `settings.toml`、`season.toml` 和两个规则文件（先校验再保存、自动备份、可恢复历史版本）；表单和"全部生效值"标出每个键的来源（默认 / 全局 / 本航季）。
 - 旧的一体式 `season.toml` 迁移：
 
 ```powershell
@@ -218,10 +218,10 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 ## 5. 日常流程
 
 1. `run`（或依次 `fetch` → `build` → `export`）。日常增量抓取通常几十到几百个请求。
-2. 在网页"结果"页（或从那里下载的离线 `report.html`）浏览：概览、各分类表格、单条航线"计划 / VAMSYS / FR24"对照、与上次运行的差异。
-   星期变更在表格里显示为 新增<ins>绿</ins> / 删除<del>红</del>；详情里的"FR24 逐日记录"是 周 × 星期 的日历格：
-   绿 = 推荐时段实飞，黄 = 其他时段实飞，红 = 有计划未见实飞，虚线 = 尚未到期的计划，底行是各星期在推荐时段的实飞周数。
-   一条航线有多个排期（如 CAO1008）时，详情先列"同航线全部排期" S1…Sn（点行切换），日历里每班后标 Sn 表示归入哪个排期，
+2. 在网页"结果"页（或从那里下载的离线 `report.html`）浏览：按结论筛选的航线表、单条航线"计划 / VAMSYS / 建议 / FR24"对照、与上次运行的差异、汇总。
+   班期用一至日七个小格显示，新增绿、删除红色划线；详情里的"FR24 执行"是 周 × 星期 的日历格（默认近 4 周，可显示整季）：
+   绿 = 本时段实飞，红 = 计划内未执行，虚线 = 未到日期，黄 = 其他时段实飞，底行是整季各星期在本时段的实飞天数。
+   一条航线有多个排期（如 CAO1008）时，详情列出"同航线其他时段" S1…Sn（点行切换），日历里每班后标 Sn 表示归入哪个排期，
    蓝 = 其他排期实飞，黄 = 不属于任何排期。
 3. 看 `重算清单.xlsx` 的 **9 人工复核** 表，处理 `_待复核` CSV 里的条目（确认无误的行可合并进对应主 CSV）。
 4. 按顺序在 FlightOpsDesk 导入：
@@ -253,8 +253,8 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 
 1. 网页"数据"页 → 新建航季（如 `2027-1`；生成只含 `[season]` 的精简 `season.toml`）。
 2. 上传本季三份 CAAC `（三字码）.xls`。
-3. "配置"页改本季 `season.toml` 的 `name`、日期（可不写，自动取计划 FD23/FD24 众数）；文件名不是标准的三份时改 `plan_files`
-   （上传时勾选"加入 plan_files"会自动加）。工作区、生效时间、Cost Index、阈值是全站设置（`settings.toml`），需要时改；
+3. "设置"页改本季 `season.toml` 的 `name`、日期（可不写，自动取计划 FD23/FD24 众数）；文件名不是标准的三份时改 `plan_files`
+   （上传时勾选"加入 plan_files"会自动加）。工作区、生效时间、Cost Index、阈值是全局设置（`settings.toml`），需要时改；
    只对本季不同的，在 `season.toml` 里写同名键覆盖。
 4. 机场等级或机队变化时改 `rules/airport_grades.toml` / `fleets.toml`（未定级机场会在报告中标记复核）。
 5. `status` 检查配置无报错，再 `run`。新航季首次抓取会把所有计划班号当作新目标，约 30–40 分钟。
@@ -271,13 +271,17 @@ python vcca_plan.py serve      # 开发用网页服务器，只监听 127.0.0.1�
 生产环境由 gunicorn 运行 `vcca.webapp:application`（见 deploy/）；账号用 `vcca_plan.py web-user set 名字` 创建
 （存在 `$VCCA_HOME/state/users.toml`，PBKDF2 哈希，不存明文）。
 
+界面为 Air China Virtual 风格，浅色 / 深色跟随系统（右上角可固定），手机宽度可用。无构建步骤、无外部依赖。
+任何页面右下角都有当前任务面板（进度、运行情况、日志末尾、停止、可选的浏览器通知）；任务完成时右上角提示下一步
+（例如抓取完成后"运行计算"，计算不会自动开始）。
+
 | 页面 | 内容 |
 |---|---|
-| 概览 | 与 `status` 相同的检查（航季、计划文件、VAMSYS revision、未定级机场、FR24 账号与缓存、配置警告）、最新结果与 CSV、快捷按钮 |
-| 运行 | 各命令的表单（fetch 选项、export 指定运行）、实时日志、进度条与剩余时间、**中断**（fetch 会保存进度）、任务历史 |
-| 结果 | 运行列表 → 单次运行：完整结果浏览（分类、搜索筛选、详情抽屉、FR24 逐日日历、差异——可选对比任意更早的运行）；左栏按 FlightOpsDesk 导入顺序列出 CSV，单个下载或整个文件夹 zip；重新导出 |
+| 概览 | 航季与周次、"同步流程"五步（准备数据、抓取、计算、导出、导入）的实际状态、待处理事项、最近一次结果、数据源（与 `status` 相同的检查） |
+| 运行 | 各命令的选项（fetch 目标、export 指定运行）、实时日志（按级别筛选、查找、下载）、进度与剩余时间、**停止**（fetch 会保存进度）、任务历史 |
+| 结果 | 运行列表与结果对比 → 单次运行：按结论筛选、搜索（`/`）、选列、列表与详情并排（可拖动分隔条，↑↓ 切换、Esc 关闭）、FR24 日历、差异、汇总、导出当前筛选为 CSV；筛选与选中行保存在链接里；"下载"菜单按 FlightOpsDesk 导入顺序列出 CSV，另有 zip 和离线报告；重新导出 |
 | 数据 | 上传 VAMSYS `workspaces.db`（只保存本工具用到的三张表，不保存 `secrets` 等；校验后替换，备份 5 份）并在下拉框选择工作区（默认选名为 vCCA 的，保存写入 `settings.toml`）；上传 CAAC 计划 `.xls`；导入 `fr24_cache.db`（校验结构后替换，备份 3 份）；新建航季 |
-| 配置 | 编辑 `settings.toml` / `season.toml` / `rules/airport_grades.toml` / `rules/fleets.toml`：仅校验、保存（先完整校验，失败不写入；保存前自动备份）、历史版本预览与恢复；"生效值"表；Ctrl+S 保存 |
+| 设置 | 表单（每项标明来自默认 / 全局 / 本航季，目标航司旁勾选"货运"，FR24 账户单独保存）；或直接编辑 `settings.toml` / `season.toml` / `rules/airport_grades.toml` / `rules/fleets.toml`（边改边校验，保存前自动备份，历史版本对比与恢复，Ctrl+S 保存） |
 | 说明 | 日常流程与 FlightOpsDesk 导入顺序 |
 
 - 同一时间只能运行一个任务；任务运行中不能保存配置或上传数据。任务日志在 `$VCCA_HOME/state/jobs/`，服务重启后仍可回看。

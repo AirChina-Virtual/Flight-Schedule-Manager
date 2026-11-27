@@ -84,7 +84,7 @@ sudo bash deploy/install.sh --domain vcca.example.com --email you@example.com
 
 浏览器打开 `https://<域名>/`，用刚才的网页账号登录。所有数据都在网页的**数据页**上传：
 
-- 新建航季，然后在配置页填好航季名称、起止日期、VAMSYS workspace 等；
+- 新建航季，然后在设置页填好航季名称、起止日期、VAMSYS workspace 等；
 - 上传 VAMSYS `workspaces.db`（上限 512 MB）；
 - 上传 CAAC 计划 `.xls`；
 - 可选：导入本机已有的 `fr24_cache.db`，免去首次 fetch 的 30–40 分钟。

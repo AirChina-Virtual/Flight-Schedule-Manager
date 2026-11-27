@@ -171,6 +171,14 @@ class TestAuth(WebTestCase):
         self.assertEqual(hd["x-content-type-options"], ["nosniff"])
         self.assertEqual(self.call("GET", "/static/report.js")[0], 200)
 
+    def test_static_files_are_revalidated(self):
+        st, hd, b = self.call("GET", "/static/acv-logo.svg", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertIn(b"currentColor", b)                                   # inlined by the app: follows the theme
+        self.assertEqual(hd["content-encoding"], ["gzip"])
+        st, _, b = self.call("GET", "/static/acv-logo.svg", headers={"If-None-Match": hd["etag"][0]})
+        self.assertEqual((st, b), (304, b""))
+
     def test_login_logout_and_cookie_flags(self):
         st, _ = self.jcall("POST", "/api/login", {"username": "alice", "password": "nope"}, ip="10.9.9.9")
         self.assertEqual(st, 401)

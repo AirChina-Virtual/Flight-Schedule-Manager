@@ -79,11 +79,11 @@ VAMSYS_BACKUPS_KEPT = 5
 CACHE_BACKUPS_KEPT = 3
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 PLAN_NAME_RE = re.compile(r"[\w㐀-鿿（）()\-.+ ]{1,120}\.xls", re.IGNORECASE)
-CONFIG_KEYS = {"settings": "settings.toml（全站）", "season": "season.toml（本航季）",
+CONFIG_KEYS = {"settings": "settings.toml（全局）", "season": "season.toml（本航季）",
                "airport_grades": "rules/airport_grades.toml", "fleets": "rules/fleets.toml"}
 SQLITE_MAGIC = b"SQLite format 3\x00"
 OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
-SEASON_TEMPLATE = """# vCCA 航季配置（网页新建 {created}）。只写本航季的设置；全站设置（工作区、航司、Cost Index、阈值…）
+SEASON_TEMPLATE = """# vCCA 航季配置（网页新建 {created}）。只写本航季的设置；全局设置（工作区、航司、Cost Index、阈值…）
 # 在 $VCCA_HOME/settings.toml，这里写同名键可只对本航季覆盖。
 [season]
 name = "{name}"
@@ -423,7 +423,7 @@ class App:
         if isinstance(body, (bytes, bytearray)):
             ct = resp.content_type
             if (req.accepts_gzip() and len(body) > 1024 and not any(h[0] == "Content-Encoding" for h in headers)
-                    and (ct.startswith(("application/json", "text/")) or "javascript" in ct)):
+                    and (ct.startswith(("application/json", "text/", "image/svg+xml")) or "javascript" in ct)):
                 body = gzip.compress(bytes(body), 5)
                 headers += [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
             headers.append(("Content-Length", str(len(body))))
@@ -554,7 +554,11 @@ class App:
         ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype.endswith("javascript"):
             ctype += "; charset=utf-8"
-        return Response(p.read_bytes(), 200, ctype, [("Cache-Control", "no-cache")])
+        st = p.stat()                      # always revalidated; unchanged files answer 304 without a body
+        headers = [("ETag", f'"{st.st_mtime_ns:x}-{st.st_size:x}"'), ("Cache-Control", "no-cache")]
+        if req.header("If-None-Match") == headers[0][1]:
+            return Response(b"", 304, ctype, headers)
+        return Response(p.read_bytes(), 200, ctype, headers)
 
     # ------------------------------------------------------------------ seasons / status
     def _season_dir(self, name: str | None, *, required: bool = False) -> Path:
@@ -603,7 +607,7 @@ class App:
         dst.mkdir(parents=True, exist_ok=True)
         (dst / C.SEASON_FILE).write_text(text, encoding="utf-8")
         return json_response({"ok": True, "season": name,
-                              "next": "上传本季 CAAC 计划 .xls，并在配置页修改 [season] 的 name / 日期"})
+                              "next": "上传本季 CAAC 计划 .xls，并在设置页修改 [season] 的 name / 日期"})
 
     def h_status(self, req: Request) -> Response:
         sdir = self._season_dir(req.query.get("season"))
@@ -710,7 +714,7 @@ class App:
         try:
             return C.load_config(sdir, strict=False, derive_dates=False)
         except C.ConfigError as e:
-            raise HTTPError(422, "配置错误，先在配置页修正", errors=e.errors) from None
+            raise HTTPError(422, "配置错误，先在设置页修正", errors=e.errors) from None
 
     def _run_dir(self, sdir: Path, run: str) -> Path:
         if not RUN_RE.fullmatch(run or ""):
@@ -785,7 +789,7 @@ class App:
                         run_task("report", {"season_dir": str(sdir), "run": run})
                     except WorkerError as e:
                         if e.type == "ConfigError":
-                            raise HTTPError(422, "配置错误，先在配置页修正", errors=[str(e)]) from None
+                            raise HTTPError(422, "配置错误，先在设置页修正", errors=[str(e)]) from None
                         raise HTTPError(500, f"生成结果数据失败: {e}") from None
         return rd
 
@@ -1385,7 +1389,7 @@ class App:
             status, res = self._save_config(sdir, "settings", new, mtime)
         if res.get("ok") and self._site_vamsys(sdir)["workspace_source"] == "season":
             res.setdefault("warnings", []).append(
-                f"航季 {sdir.name} 的 season.toml 里也写了 [vamsys] workspace_id，它会覆盖全站设置")
+                f"航季 {sdir.name} 的 season.toml 里也写了 [vamsys] workspace_id，它会覆盖全局设置")
         res["workspace_id"] = wid
         return json_response(res, status)
 

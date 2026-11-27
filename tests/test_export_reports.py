@@ -102,7 +102,7 @@ class TestHtml(unittest.TestCase):
             html = p.read_text(encoding="utf-8")
         self.assertEqual(html.count("</script>"), 3)
         self.assertNotRegex(html, r"""(?:src|href)\s*=\s*["']?(?:https?:)?//""")   # no external resources
-        self.assertIn("prefers-color-scheme:dark", html)
+        self.assertIn("color-scheme:light dark", html)             # light / dark follow the system setting
         blob = re.search(r'<script type="application/json" id="data">(.*?)</script>', html, re.S).group(1)
         data = json.loads(blob)
         det = json.loads(re.search(r'<script type="application/json" id="detail">(.*?)</script>', html, re.S).group(1))
@@ -117,7 +117,7 @@ class TestHtml(unittest.TestCase):
         self.assertEqual(data["cal_range"]["tol"], S.cfg().thresholds.plan_attach[0])
         self.assertIn("cal", det[0]["ev"])
         self.assertFalse({"ev", "tgt", "cur", "plan", "det"} & set(data["rows"][0]))   # table rows stay small
-        self.assertIn("function calendar(r)", html)
+        self.assertIn("function calendar(r,m)", html)
         self.assertIn("function slotTable(r)", html)
 
     def test_report_files_and_streamed_html(self):
@@ -144,6 +144,34 @@ class TestHtml(unittest.TestCase):
             self.assertIn("<title>t&lt;1&gt;</title>", html)
             self.assertEqual(html.count("</script>"), 3)
             os.utime(rd / H.REPORT_FILE, ns=(0, 0))                     # older than the decisions -> stale
+            self.assertFalse(H.report_files_fresh(rd))
+
+    def test_review_notes_and_airport_names(self):
+        meta, ds, vs = W.world()
+        payload = H.build_payload(meta, ds, S.cfg(), vamsys=vs)
+        self.assertEqual(next(iter(payload)), "v")
+        self.assertEqual(payload["v"], H.REPORT_VERSION)
+        rows = {r["i"]: r for r in payload["rows"]}
+        for i, d in enumerate(ds):
+            self.assertEqual("rn" in rows[i], d.needs_review)
+        dropped = next(rows[i] for i, d in enumerate(ds) if "WEEKDAY_DROPPED" in d.review_flags)
+        self.assertEqual(dropped["dd"], "5")                        # Friday (一三五→一三)
+        self.assertEqual(dropped["rn"], "周五未执行")
+        names = payload["airports"]
+        self.assertEqual(names["ZBAA"], "北京首都")                  # the comment in rules/airport_grades.toml
+        self.assertTrue(set(names) <= {a for d in ds for a in (d.target.orig, d.target.dest)})
+        self.assertEqual(H.airport_names({"ZBAA", "QQQQ"}), {})     # no config, no VAMSYS: unnamed airports left out
+
+    def test_old_report_files_are_stale(self):
+        meta, ds, _ = W.world()
+        with tempfile.TemporaryDirectory() as tmp:
+            rd = Path(tmp)
+            dump_decisions(rd / "decisions.json", meta, ds)
+            payload = H.build_payload(meta, ds, S.cfg())
+            H.write_report_files(rd, payload)
+            self.assertTrue(H.report_files_fresh(rd))
+            del payload["v"]                                        # written before the payload had a version
+            H.write_report_files(rd, payload)
             self.assertFalse(H.report_files_fresh(rd))
 
     def test_without_previous(self):

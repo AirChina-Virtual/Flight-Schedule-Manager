@@ -8,6 +8,9 @@ evidence side by side, reasons via models.describe_reason), and a diff against t
 The decisions are embedded as one JSON blob and rendered client-side (incremental rendering keeps ~3000 rows fast).
 Light / dark follow ``prefers-color-scheme``; a header button overrides it.
 
+Besides the rows the payload has ``airports`` (display names of the airports used: the Chinese comment in
+rules/airport_grades.toml, else the VAMSYS name) and per row the short review note (``rn``, dropped weekdays ``dd``).
+
 Run folder files (``write_report_files``, written by ``export`` or on first view in the web app): ``report.json.gz``
 = the payload with the table rows only (what the result page loads) and ``report_detail.json.gz`` = the per-row
 detail (plan / VAMSYS / target / FR24 evidence, ~2/3 of the bytes), loaded when a detail pane is first opened.
@@ -19,14 +22,16 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 from . import export_csv as XC
 from . import report_summary as RS
-from .config import decisions_file
-from .models import CATEGORY_ZH, CSV_FILE, Decision, DecisionCategory, RunMeta, load_decisions, write_json_gz
+from .config import decisions_file, layout
+from .models import (CATEGORY_ZH, CSV_FILE, Decision, DecisionCategory, ReasonCode, RunMeta, load_decisions,
+                     write_json_gz)
 from .util_time import days_to_fd3, ts_utc_date
 
 if TYPE_CHECKING:
@@ -36,6 +41,21 @@ if TYPE_CHECKING:
 HTML_NAME = "report.html"
 REPORT_FILE = "report.json.gz"                 # payload without the per-row detail
 DETAIL_FILE = "report_detail.json.gz"          # [detail of row i, ...]
+#: bump when the payload changes: older report files are then rewritten on first view
+REPORT_VERSION = 2
+
+#: review flag -> short note shown in the result table
+REVIEW_NOTE = {
+    ReasonCode.NO_DATA_REFETCH: "缺 FR24 数据", ReasonCode.END_DATE_CLEARED: "清空 End Date",
+    ReasonCode.UNRATED_AIRPORT: "机场未定级", ReasonCode.FLEET_NO_TYPE_INFO: "缺机型信息",
+    ReasonCode.FLEET_WB_DOWNGRADED: "宽体降为窄体", ReasonCode.FLEET_EXCLUSION_FALLBACK: "机队回退",
+    ReasonCode.AIRPORT_MISSING: "新增机场缺名称",
+}
+#: export_csv.skip_reason -> why a decision is left out of its CSV
+SKIP_ZH = {"already_retiring": "已设 End Date", "no_changes": "无变化", "no_csv_fields": "需手工处理",
+           "no_vroute_id": "缺 ID"}
+#: ``ZBAA = "4F"  # 北京首都 (...)`` in airport_grades.toml -> ("ZBAA", "北京首都")
+_AIRPORT_COMMENT_RE = re.compile(r'(?m)^[ \t]*([A-Z0-9]{4})[ \t]*=[ \t]*"[^"\r\n]*"[ \t]*#[ \t]*([^\r\n(（;；,，]+)')
 
 #: RouteTarget fields compared by diff_runs (start/end dates are excluded: they follow the run's effective time)
 DIFF_FIELDS = ("type", "dep", "arr", "days", "fleet_ids", "cost_index", "hidden")
@@ -129,6 +149,47 @@ def _tgt(t, fleet_label) -> dict[str, Any]:
             "ed": t.end_date}
 
 
+def airport_names(codes: Sequence[str] | set[str], cfg: "Config | None" = None,
+                  vamsys: "VamsysSnapshot | None" = None) -> dict[str, str]:
+    """{ICAO: display name} for ``codes``: the Chinese comment in rules/airport_grades.toml, else the VAMSYS airport
+    name, else settings [airports] names. Airports without any name are left out."""
+    zh: dict[str, str] = {}
+    if cfg is not None:
+        try:
+            text = (layout(cfg.home).rules / "airport_grades.toml").read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        zh = {m[1]: m[2].strip() for m in _AIRPORT_COMMENT_RE.finditer(text) if not m[2].isascii()}
+    out = {}
+    for a in sorted(codes):
+        name = zh.get(a)
+        if not name and vamsys is not None and a in vamsys.airports:
+            name = vamsys.airports[a].name.title()
+        if not name and cfg is not None:
+            name = cfg.airport_names.get(a, "")
+        if name:
+            out[a] = name
+    return out
+
+
+def _review_notes(d: Decision) -> tuple[str, str]:
+    """(short note of the review flags, weekdays dropped for lack of FR24 flights as digits '46')."""
+    dropped: set[int] = set()
+    if str(ReasonCode.WEEKDAY_DROPPED) in d.review_flags:
+        for r in d.reasons:
+            if str(r.code) == str(ReasonCode.WEEKDAY_DROPPED):
+                dropped |= set(r.params.get("old") or ()) - set(r.params.get("new") or ())
+        dropped -= set(d.target.days or ())
+    days = "".join(str(x + 1) for x in sorted(dropped))
+    notes = []
+    for f in d.review_flags:
+        if f == str(ReasonCode.WEEKDAY_DROPPED):
+            notes.append("周" + "、".join("一二三四五六日"[int(x) - 1] for x in days) + "未执行" if days else "删减班期")
+        else:
+            notes.append(REVIEW_NOTE.get(f, f))
+    return "，".join(notes), days
+
+
 def _row(i: int, d: Decision, fleet_label, csv_target: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """(table row, detail) of one decision. The table row has what the table, filters, search and the slot table
     need; ``cd`` = VAMSYS weekdays when the days change. The detail (loaded on demand) completes ``tgt`` / ``cur``
@@ -151,6 +212,10 @@ def _row(i: int, d: Decision, fleet_label, csv_target: str) -> tuple[dict[str, A
     }
     if d.plan_refs:
         r["pr"] = d.plan_refs                                   # searchable
+    if d.needs_review:
+        r["rn"], days = _review_notes(d)
+        if days:
+            r["dd"] = days
     tgt = _tgt(t, fleet_label)
     cur: Any = _tgt(d.current, fleet_label) if d.current is not None else None
     if cur == tgt:
@@ -184,7 +249,7 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
         if stem is None:
             return ""
         why = XC.skip_reason(stem, d)
-        return f"不导出（{why}）" if why else XC.file_key(stem, d)
+        return f"不导出（{SKIP_ZH.get(why, why)}）" if why else XC.file_key(stem, d)
 
     counts = Counter(str(d.category) for d in decisions)
     cats = []
@@ -196,7 +261,9 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
         cats.append({"code": c, "zh": RS.category_zh(c), "csv": stem or "", "n": counts.get(c, 0),
                      "rv": sum(1 for d in decisions if str(d.category) == c and d.needs_review)})
     summary = RS.summarize(meta, decisions, csv_counts=csv_plan.counts, warnings=csv_plan.warnings, vamsys=vamsys)
+    codes = {a for d in decisions for a in (d.target.orig, d.target.dest) if a}
     payload: dict[str, Any] = {
+        "v": REPORT_VERSION,                      # first key: report_files_fresh reads it from the file's start
         "meta": meta.to_dict(),
         "meta_fmt": {"generated_at": RS.fmt_utc_str(meta.generated_at),
                      "effective_time": RS.fmt_utc_str(meta.effective_time),
@@ -205,6 +272,7 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
         "summary": summary,
         "csv": [{"key": k, "name": XC.csv_filename(k, n), "n": n} for k, n in csv_plan.counts.items()],
         "cats": cats,
+        "airports": airport_names(codes, cfg, vamsys),
         "rows": [],
         # calendar frame of the per-day FR24 grid: season dates + last day with FR24 data (UTC)
         "cal_range": {"start": meta.season_start, "end": meta.season_end,
@@ -264,15 +332,19 @@ def diff_for_runs(run_dir: Path, prev_dir: Path | None) -> dict[str, Any] | None
 # run folder files: report.json.gz + report_detail.json.gz
 # =====================================================================================================================
 def report_files_fresh(run_dir: Path) -> bool:
-    """Both report files exist and are not older than the run's decisions."""
+    """Both report files exist, are not older than the run's decisions and have the current payload version."""
     run_dir = Path(run_dir)
     dec = decisions_file(run_dir)
     if dec is None:
         return False
     try:
         t = dec.stat().st_mtime_ns
-        return all((run_dir / n).stat().st_mtime_ns >= t for n in (REPORT_FILE, DETAIL_FILE))
-    except OSError:
+        if any((run_dir / n).stat().st_mtime_ns < t for n in (REPORT_FILE, DETAIL_FILE)):
+            return False
+        head = b'{"v":%d,' % REPORT_VERSION
+        with gzip.open(run_dir / REPORT_FILE, "rb") as f:
+            return f.read(len(head)) == head
+    except (OSError, EOFError):
         return False
 
 
