@@ -44,7 +44,7 @@ HTML_NAME = "report.html"
 REPORT_FILE = "report.json.gz"                 # payload without the per-row detail
 DETAIL_FILE = "report_detail.json.gz"          # [detail of row i, ...]
 #: bump when the payload changes: older report files are then rewritten on first view
-REPORT_VERSION = 3
+REPORT_VERSION = 4
 
 #: reasons of the "去回程缺失" filter (a rotation with one leg missing from the plan)
 ROTATION_CODES = (ReasonCode.ROTATION_GAP_LEG, ReasonCode.HOLD_ROTATION_GAP_BLIND)
@@ -317,6 +317,8 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
     summary = RS.summarize(meta, decisions, csv_counts=csv_plan.counts, warnings=csv_plan.warnings, vamsys=vamsys)
     codes = {a for d in decisions for a in (d.target.orig, d.target.dest) if a}
     audit = fleet_airport_audit(decisions, cfg, vamsys, csv_target)
+    audit["aliases"] = [dict(a, routes=meta.alias_route_counts.get(a["from"], 0)) for a in meta.airport_aliases]
+    audit["alias_conflicts"] = meta.alias_conflicts
     payload: dict[str, Any] = {
         "v": REPORT_VERSION,                      # first key: report_files_fresh reads it from the file's start
         "meta": meta.to_dict(),

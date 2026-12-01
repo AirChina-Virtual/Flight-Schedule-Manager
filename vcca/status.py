@@ -8,10 +8,12 @@ formats the epoch itself with an explicit time zone.
 from __future__ import annotations
 
 import datetime as _dt
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 from . import config as C
+from .airport_aliases import resolve
 
 
 def fmt_mtime(ts: float) -> str:
@@ -41,7 +43,16 @@ def collect_status(season: str | Path | None = None) -> dict[str, Any]:
     try:
         cfg = C.load_config(season, strict=False)
     except C.ConfigError as e:
-        return {"ok": False, "error": str(e), "errors": list(e.errors)}
+        out.update(ok=False, error=str(e), errors=list(e.errors))
+        # The settings page can already edit aliases before a workspace is selected.
+        try:
+            rows = C.effective_values(season)["rows"]
+            manual = next(r["value"] for r in rows if (r["section"], r["key"]) == ("airports", "alias"))
+            C.validate_manual(manual)
+        except (C.ConfigError, ValueError):
+            return out
+        out["config"] = {"airport_aliases": resolve(manual, {}, None, ()).rows, "airport_alias_partial": True}
+        return out
     out["season"] = cfg.season_name
     out["config"] = {
         "season_label": cfg.season_label, "season_name": cfg.season_name, "season_file": str(cfg.season_file),
@@ -58,6 +69,8 @@ def collect_status(season: str | Path | None = None) -> dict[str, Any]:
     }
 
     # ---- CAAC plan
+    pd = vs = None
+    catalog = None
     files = [_file_info(p) for p in cfg.plan_files]
     plan: dict[str, Any] = {"files": files, "ok": all(f["exists"] for f in files)}
     if plan["ok"]:
@@ -65,15 +78,13 @@ def collect_status(season: str | Path | None = None) -> dict[str, Any]:
 
         try:
             pd = caac.load_plan(cfg)
-            groups = caac.group_legs(pd.legs, dict(cfg.airport_alias))
-            gaps = caac.detect_rotation_gaps(pd.legs, cfg.number_prefix)
             by_op: dict[str, int] = {}
             for leg in pd.legs:
                 by_op[leg.op] = by_op.get(leg.op, 0) + 1
             plan.update({
                 "rows": len(pd.rows), "rows_by_file": dict(pd.files), "legs": len(pd.legs),
                 "legs_by_op": sorted(by_op.items(), key=lambda kv: -kv[1]), "numbers": len(pd.numbers),
-                "groups": len(groups), "single_day": sum(leg.single_day for leg in pd.legs), "gaps": len(gaps),
+                "single_day": sum(leg.single_day for leg in pd.legs),
                 "fd23": pd.fd23_mode, "fd24": pd.fd24_mode,
             })
         except Exception as e:  # noqa: BLE001 - CLI let this raise; keep it visible but structured
@@ -111,12 +122,27 @@ def collect_status(season: str | Path | None = None) -> dict[str, Any]:
 
             with FR24Store.open(cfg, readonly=True) as st:
                 s = st.stats(cfg)
+                try:
+                    catalog = st.airport_catalog()
+                except sqlite3.Error as e:
+                    out["config"]["warnings"].append(f"FR24 机场对照读取失败，仅使用手写和内置别名：{e}")
             cache["stats"] = {"rows": s.rows, "last_fetch_at": s.last_fetch_at,
                               "last_fetch_fmt": fmt_ts(s.last_fetch_at) or "",
                               "targets_by_priority": dict(s.targets_by_priority), "stale_targets": s.stale_targets}
         except Exception as e:  # noqa: BLE001
             cache["stats_error"] = str(e)
     out["cache"] = cache
+
+    used = {c for leg in pd.legs for c in (leg.orig, leg.dest)} if pd else set()
+    if catalog:
+        used.update(catalog.used)
+    partial = vs is None or catalog is None
+    aliases = resolve(cfg.manual_airport_alias, vs.airports if vs else {}, catalog.info if catalog else None, used)
+    out["config"].update(airport_aliases=aliases.rows, airport_alias_partial=partial)
+    if pd is not None:
+        mapping = aliases.mapping
+        plan["groups"] = len(caac.group_legs(pd.legs, mapping))
+        plan["gaps"] = len(caac.detect_rotation_gaps(pd.legs, cfg.number_prefix, mapping))
 
     # ---- runs
     runs = cfg.list_runs()

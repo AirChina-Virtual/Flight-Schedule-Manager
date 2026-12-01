@@ -706,7 +706,7 @@ class App:
                 paths.append(out_root / runs[-1])
         except OSError:
             pass
-        sig = []
+        sig = ["airport-aliases-v1"]
         for p in paths:
             try:
                 st = p.stat()
@@ -1162,10 +1162,13 @@ class App:
                 else defaults[sect][key]
             value = ch.get("value")
             try:
-                if value is None or C._same(value, fallback):
-                    new[target] = C.set_toml_key(new[target], sect, key, delete=True)
-                else:
-                    new[target] = C.set_toml_key(new[target], sect, key, value)
+                is_alias = (sect, key) == ("airports", "alias")
+                if is_alias and value is not None:
+                    C.validate_manual(value)
+                    if not value:
+                        value = None
+                new[target] = C.set_toml_key(new[target], sect, key, value, replace_table=is_alias,
+                                             delete=value is None or C._same(value, fallback))
             except (ValueError, TypeError) as e:
                 raise HTTPError(400, str(e)) from None
         mtimes = d.get("mtimes") or {}

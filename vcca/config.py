@@ -45,6 +45,7 @@ from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 
 from . import util_time as ut
+from .airport_aliases import BUILTIN_AIRPORT_ALIASES, validate_manual
 
 # ------------------------------------------------------------------ fixed layout -------------------------------------
 WORK_DIR = Path(__file__).resolve().parent.parent          # code checkout (server: /opt/vcca/app)
@@ -399,6 +400,7 @@ class Config:
     settings_file: Path | None = None                                          # $VCCA_HOME/settings.toml
     site_raw: Mapping[str, Any] = field(default_factory=dict, repr=False)     # settings.toml as read
     sources: Mapping[str, str] = field(default_factory=dict, repr=False)      # 'sect.key' -> 'site'|'season'
+    manual_airport_alias: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     # ---- derived paths
     @property
@@ -676,6 +678,8 @@ def _layers(site_raw: dict, season_raw: dict, warns: list[str]) -> tuple[dict[st
     for src, raw, where, allow in (("site", site_raw, SETTINGS_FILE, False), ("season", season_raw, SEASON_FILE, True)):
         for sect, kv in _clean_layer(raw, where, allow_season=allow, warns=warns).items():
             for k, v in kv.items():
+                if (sect, k) == ("airports", "alias") and isinstance(data[sect][k], dict) and isinstance(v, dict):
+                    v = {**data[sect][k], **v}
                 data[sect][k] = v
                 sources[f"{sect}.{k}"] = src
     return data, sources
@@ -879,7 +883,14 @@ def load_config(season: str | Path | None = None, *, strict: bool = True, derive
         errs.append("[vamsys] collection 应为整数")
 
     # airports
-    alias = {str(k).upper(): str(x).upper() for k, x in dict(a["alias"]).items()}
+    alias = a["alias"]
+    if isinstance(alias, dict):
+        # Existing hand-written TOML accepts lower-case ICAOs. The form validates its input before writing.
+        alias = {str(k).upper(): str(x).upper() for k, x in alias.items()}
+    try:
+        validate_manual(alias)
+    except ValueError as e:
+        errs.append(str(e))
     names = {str(k).upper(): str(x) for k, x in dict(a["names"]).items()}
 
     # export
@@ -948,7 +959,8 @@ def load_config(season: str | Path | None = None, *, strict: bool = True, derive
         target_ops=target,
         cargo_ops=cargo,
         number_prefix=prefix,
-        airport_alias=MappingProxyType(alias),
+        airport_alias=MappingProxyType({**BUILTIN_AIRPORT_ALIASES, **alias}),
+        manual_airport_alias=MappingProxyType(alias),
         airport_names=MappingProxyType(names),
         effective_time_mode=eff,
         default_cost_index=MappingProxyType(ci),
@@ -1057,16 +1069,25 @@ def _keep_comment(line: str) -> str:
     return ""
 
 
-def set_toml_key(text: str, section: str, key: str, value: Any = None, *, delete: bool = False) -> str:
+def set_toml_key(text: str, section: str, key: str, value: Any = None, *, delete: bool = False,
+                 replace_table: bool = False) -> str:
     """Set (or with ``delete`` remove) ``key`` in ``[section]`` of TOML ``text``, keeping comments, other keys and
     line endings. A missing table is appended. Dotted keys (``key.x = ..``) of the same top-level key are replaced
-    as a whole. Raises ValueError when the result would not read back as intended (e.g. a ``[section.key]`` table)."""
+    as a whole. With replace_table, an existing [section.key] is replaced by an inline value (or deleted).
+    Raises ValueError when the result would not read back as intended."""
     nl = "\r\n" if "\r\n" in text else "\n"
     before = tomllib.loads(text)
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith(("\n", "\r")):
         lines[-1] += nl
     new_line = f"{_toml_key(key)} = {toml_value(value)}" if not delete else None
+    if replace_table:
+        sub = next((t for t in _toml_tables(lines) if t[0] == f"{section}.{key}"), None)
+        if sub:
+            _, hdr, entries, _ = sub
+            for _, a, b in reversed(entries):
+                del lines[a:b + 1]
+            del lines[hdr]
     tbl = next((t for t in _toml_tables(lines) if t[0] == section), None)
     if tbl is None:
         if not delete:

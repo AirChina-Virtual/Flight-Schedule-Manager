@@ -443,6 +443,45 @@ class TestConfigEditing(WebTestCase):
             mtimes = {k: self.get_file(k)["mtime_ns"] for k in ("settings", "season")}
         return self.authed("POST", "/api/config/form", {"season": SEASON, "changes": changes, "mtimes": mtimes})
 
+    def test_airport_alias_form_and_partial_status(self):
+        change = {"section": "airports", "key": "alias"}
+        for invalid in ({"abcD": "ZBAA"}, {"ABCD": "AAA"}, ["ZBAA"]):
+            st, d = self.form([{**change, "value": invalid}])
+            self.assertEqual(st, 400, d)
+            self.assertIn("error", d)
+        for empty in ({}, None):
+            self.assertEqual(self.form([{**change, "value": {"ZOLD": "ZNEW"}}])[0], 200)
+            _, d = self.authed("GET", "/api/config", query=f"season={SEASON}")
+            self.assertEqual(next(r["value"] for r in d["effective"]["rows"]
+                                  if r["section"] == "airports" and r["key"] == "alias"), {"ZOLD": "ZNEW"})
+            self.assertIn('ZOLD = "ZNEW"', self.get_file("settings")["text"])
+            _, d = self.authed("GET", "/api/status", query=f"season={SEASON}&refresh=1")
+            self.assertTrue(d["config"]["airport_alias_partial"])
+            self.assertEqual({a["source"] for a in d["config"]["airport_aliases"]}, {"builtin", "manual"})
+            self.assertEqual(self.form([{**change, "value": empty}])[0], 200)
+            self.assertNotIn("alias", C.tomllib.loads(self.get_file("settings")["text"]).get("airports", {}))
+
+    def test_partial_aliases_before_workspace_selection(self):
+        f = self.home / "settings.toml"
+        f.write_text(SETTINGS_TOML.replace(WS_ID, "") + '\n[airports]\nalias = { ZOLD = "ZNEW" }\n', encoding="utf-8")
+        _, st = self.authed("GET", "/api/status", query=f"season={SEASON}&refresh=1")
+        self.assertFalse(st["ok"])  # the missing workspace is still reported
+        self.assertTrue(st["config"]["airport_alias_partial"])
+        self.assertEqual({a["from"] for a in st["config"]["airport_aliases"]}, {"ZOLD", "ZSJA", "ZPLX"})
+
+    def test_airport_alias_subtable_can_be_saved_and_cleared(self):
+        path = self.home / "settings.toml"
+        original = path.read_text(encoding="utf-8") + '\n[airports.alias]\nZOLD = "ZNEW"\n\n[airports.names]\nZNEW = "Airport"\n'
+        for value in ({"ZAAA": "ZBBB"}, {}, None):
+            path.write_text(original, encoding="utf-8")
+            st, d = self.form([{"section": "airports", "key": "alias", "value": value}])
+            self.assertEqual(st, 200, d)
+            t = path.read_text(encoding="utf-8")
+            self.assertEqual(C.tomllib.loads(t)["airports"],
+                             {"names": {"ZNEW": "Airport"}, **({"alias": value} if value else {})})
+            if value:
+                self.assertIn('alias = { ZAAA = "ZBBB" }', t)
+
     def test_form_writes_each_key_to_its_file(self):
         st, d = self.form([{"section": "season", "key": "name", "value": "表单航季"},
                            {"section": "fetch", "key": "rate_per_sec", "value": 1.5},

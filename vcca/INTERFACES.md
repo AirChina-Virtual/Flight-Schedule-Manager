@@ -9,7 +9,7 @@ authoritative (docstrings there carry the detailed rules). Implemented now (step
 
 | Thing | Representation |
 |---|---|
-| route key | `RouteKey = (op, callsign, orig, dest)`; airports in **VAMSYS codes** (`cfg.vamsys_airport()` / `airports.alias` applied). Exception: `PlanLeg.orig/dest` and `RotationGap` keep plan codes. |
+| route key | `RouteKey = (op, callsign, orig, dest)`; build and status resolve plan and FR24 airports to VAMSYS codes before grouping or detecting rotation gaps. `PlanLeg.orig/dest` retain the source codes. With no alias argument, `detect_rotation_gaps` still returns plan codes. |
 | time of day | `'HH:MM'` UTC string (plus `*_min` ints where useful). Fields named `bjt_*` are plan-local. |
 | weekdays | `frozenset[int]`, 0 = Monday. Convert with `util_time.days_to_vdays / vdays_to_days / days_to_fd3 / fd3_to_days`. |
 | timestamps | int UNIX seconds UTC. |
@@ -70,6 +70,9 @@ settings.toml + season.toml + rules/*.toml ($VCCA_HOME) ──> config.load_conf
 `load_plan(cfg) -> PlanData`, `iter_plan_rows(path)`, `parse_row_legs(row, ...) -> [PlanLeg]`, `group_legs(legs, alias) -> {key: PlanGroup}`, `build_slots(legs) -> [PlanSlot]`, `detect_rotation_gaps(legs, prefix) -> {key: RotationGap}`, `fd23_fd24_modes(paths, ops)`, `fd5_as_utc_alternative(leg) -> (dep, days)`, `bjt_block_min(leg)`, `legacy_leg_dict(leg)`.
 Parity: legs equal legacy `load_raw_preplan()` field-by-field (3475 rows, 3571 legs, 2087 numbers, 29 gaps).
 `PlanGroup.raw_slots` = raw plan slots (identical UTC dep/arr merged, no FR24 calibration); single-day legs are kept in `legs` (`single_day_legs`, `is_single_day_only`).
+
+### Airport aliases (B1)
+`airport_aliases.resolve` applies manual overrides (season over site), then unique IATA matches in the VAMSYS airport table, then built-ins. FR24's airport catalogue fills missing source IATAs only when the recorded ICAO/IATA pairs agree. `RunMeta.airport_aliases` records the winning source for each code; historical reports read this snapshot. In `audit.aliases`, `routes` counts distinct canonical route keys: multiple legs, dates and sources for the same route count once per alias. Unresolved IATA collisions are listed in `audit.alias_conflicts`. For the status and settings-form payloads, see [C1](../docs/工作计划.md#c1-机场别名).
 
 ### `vamsys`
 `load_vamsys(cfg) -> VamsysSnapshot(workspace_id, workspace_name, revision, storage_revision, airports{code: VAirport}, fleets{id: VFleet}, aircraft[VAircraft], routes[VRoute], routings)`; views `commercial_routes, special_routes, routes_by_key(), route_by_id(), has_airport(code), fleet_labels(fids), registrations_by_fleet(), counts()`; `read_revision(cfg)`, `connect_ro(path)`, `parse_route(row, ops)`.

@@ -44,12 +44,14 @@ import dataclasses
 import datetime as _dt
 import json
 import re
+import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import util_time as ut
+from .airport_aliases import Aliases, resolve as resolve_aliases
 from .evidence import build_evidence, fd5_utc_check
 from .fleets import FleetRecommendation, audit_fleets, recommend_fleets
 from .models import (VROUTE_CATEGORIES, Bank, Confidence, Decision, DecisionCategory, Evidence, EvidenceState,
@@ -662,19 +664,23 @@ def _callsign_ok(cs: str, has_number: bool = False) -> bool:
 def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup],
               rotation_gaps: Mapping[RouteKey, RotationGap], vamsys: "VamsysSnapshot",
               evidence: Mapping[RouteKey, Evidence], index: "ObsIndex", *, now: int | None = None,
-              airport_names: Mapping[str, str] | None = None) -> BuildResult:
-    """Pure function: all inputs in, decisions out (no I/O). See module doc for the table."""
+              airport_names: Mapping[str, str] | None = None, aliases: Aliases | None = None) -> BuildResult:
+    """Pure reconciliation. With a resolved alias snapshot, groups, gaps and observations already use its codes.
+    Existing callers may supply gaps in plan codes without a snapshot."""
     now_dt = ut.ts_to_dt(now) if now is not None else _dt.datetime.now(ut.UTC)
     eff = cfg.effective_time(now_dt)
     R = _R(cfg, vamsys, evidence, index, eff)
     th = cfg.thresholds
-    alias = cfg.airport_alias
     comm = vamsys.commercial_routes
     v_by_key: dict[RouteKey, list[VRoute]] = defaultdict(list)
     for v in comm:
         v_by_key[v.key].append(v)
-    gaps_v: dict[RouteKey, RotationGap] = {
-        (g.op, g.out_callsign, alias.get(g.orig, g.orig), alias.get(g.dest, g.dest)): g for g in rotation_gaps.values()}
+    if aliases is None:
+        aliases = resolve_aliases(cfg.manual_airport_alias, vamsys.airports, None, ())
+        gaps_v = {(g.op, g.out_callsign, cfg.vamsys_airport(g.orig), cfg.vamsys_airport(g.dest)): g
+                  for g in rotation_gaps.values()}
+    else:
+        gaps_v = rotation_gaps
 
     # ------------------------------------------------------------------ 5.6 single-day + carrier change -> work list
     work: list[tuple[RouteKey, RouteKey, PlanGroup, bool]] = []   # (target_key, raw_key, group, promoted)
@@ -1052,6 +1058,15 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     # ------------------------------------------------------------------ meta
     decisions = R.decisions
     counts = Counter(str(d.category) for d in decisions)
+    alias_routes = {k: set(v) for k, v in index.alias_routes.items()}
+    for key, group in groups.items():
+        for leg in group.legs:
+            for raw, code in ((leg.orig, key[2]), (leg.dest, key[3])):
+                if raw != code:
+                    alias_routes.setdefault(raw, set()).add(key)
+    for c in aliases.conflicts:
+        R.warnings.append(f"机场 {c['code']} 的 IATA {c['iata']} 对应多个 ICAO："
+                          + "、".join(c["candidates"]) + "，未自动映射")
     meta = RunMeta(
         season=cfg.season_name, season_label=cfg.season_label,
         generated_at=now_dt.astimezone(ut.UTC).strftime("%Y-%m-%d %H:%M:%S"), effective_time=eff,
@@ -1064,6 +1079,8 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
                        for k, v in th.as_dict().items()}, "weekday_drop_min_coverage": _drop_coverage(th)},
         threshold_hits=dict(sorted(R.hits.items())), counts=dict(sorted(counts.items())),
         warnings=list(R.warnings),
+        airport_aliases=aliases.rows, alias_conflicts=aliases.conflicts,
+        alias_route_counts={k: len(v) for k, v in alias_routes.items()},
     )
     res = BuildResult(decisions=decisions, meta=meta, threshold_hits=R.hits, warnings=list(R.warnings))
     res.target_states = target_states_from(R.ev_cache, decisions, cfg)
@@ -1249,13 +1266,16 @@ def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[dict], dict[str, An
             from .fr24_store import FR24Store
             with FR24Store.open(cfg, readonly=True) as st:
                 n = st.count_rows()
+                try:
+                    catalog = st.airport_catalog()
+                except sqlite3.Error as e:
+                    catalog = None
+                    log(f"FR24 机场对照读取失败，仅使用手写和内置别名：{e}")
                 if n:
                     rows = list(st.iter_rows())
                     extras: dict[str, Any] = {"search_index": st.search_index() or {}, "fetched_numbers": set(),
-                                              "last_fetch": "", "airport_names": {}, "iata_to_icao": {}}
+                                              "last_fetch": "", "catalog": catalog}
                     try:
-                        extras["iata_to_icao"] = st.iata_to_icao()
-                        extras["airport_names"] = {k: v[1] for k, v in st.airport_info().items() if v and v[1]}
                         extras["fetched_numbers"] = {t.query for t in st.iter_targets(TargetKind.FLIGHT) if t.last_ok_at}
                         stt = st.stats(cfg)
                         if stt.last_fetch_at:
@@ -1265,11 +1285,12 @@ def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[dict], dict[str, An
                     log(f"FR24 数据源：{cfg.cache_db}（{n} 行）")
                     return rows, extras, "store"
                 log(f"!! FR24 缓存 {cfg.cache_db} 为空（先运行 fetch，或在数据页导入 fr24_cache.db）")
+                return [], {"catalog": catalog}, "none"
         except Exception as e:  # noqa: BLE001
             log(f"!! FR24 缓存 {cfg.cache_db} 打开失败：{e}")
     else:
         log(f"!! FR24 缓存 {cfg.cache_db} 不存在（先运行 fetch，或在数据页导入 fr24_cache.db）")
-    return [], {"search_index": {}, "fetched_numbers": set(), "last_fetch": "", "airport_names": {}}, "none"
+    return [], {}, "none"
 
 
 @dataclass(slots=True)
@@ -1284,6 +1305,7 @@ class BuildInputs:
     airport_names: dict
     source: str
     last_fetch: str = ""
+    aliases: Aliases | None = None
 
 
 def load_inputs(cfg: "Config", log: LogFn = print) -> BuildInputs:
@@ -1293,15 +1315,22 @@ def load_inputs(cfg: "Config", log: LogFn = print) -> BuildInputs:
     from .vamsys import load_vamsys
 
     plan = caac.load_plan(cfg)
-    groups = caac.group_legs(plan.legs, dict(cfg.airport_alias))
-    gaps = caac.detect_rotation_gaps(plan.legs, cfg.number_prefix)
-    log(f"计划：{len(plan.rows)} 行 / {len(plan.legs)} 航段 / {len(groups)} 组 / 去回程缺失段 {len(gaps)}")
     vam = load_vamsys(cfg)
     log(f"VAMSYS：rev {vam.revision}，航线 {len(vam.routes)}（商业 {len(vam.commercial_routes)}）")
     rows, extras, source = _load_fr24_rows(cfg, log)
+    catalog = extras.get("catalog")
+    used = {c for leg in plan.legs for c in (leg.orig, leg.dest)}
+    if catalog:
+        used.update(catalog.used)
+    aliases = resolve_aliases(cfg.manual_airport_alias, vam.airports, catalog.info if catalog else None, used)
+    mapping = aliases.mapping
+    cfg = dataclasses.replace(cfg, airport_alias=mapping)
+    groups = caac.group_legs(plan.legs, mapping)
+    gaps = caac.detect_rotation_gaps(plan.legs, cfg.number_prefix, mapping)
+    log(f"计划：{len(plan.rows)} 行 / {len(plan.legs)} 航段 / {len(groups)} 组 / 去回程缺失段 {len(gaps)}")
     cao = {l.number for l in plan.legs if cfg.is_cargo_op(l.op)}
     cao |= {cfg.callsign_to_number(v.callsign) for v in vam.routes if cfg.is_cargo_op(v.op)}
-    index = build_observations(cfg, rows, cao_numbers=cao, iata_to_icao=extras.get("iata_to_icao"),
+    index = build_observations(cfg, rows, cao_numbers=cao, iata_to_icao=catalog.iata_to_icao if catalog else None,
                                search_index=extras.get("search_index"),
                                fetched_numbers=extras.get("fetched_numbers") or ())
     del rows                    # the raw rows (the largest object of a build) are not needed past this point
@@ -1310,13 +1339,14 @@ def load_inputs(cfg: "Config", log: LogFn = print) -> BuildInputs:
     keys = set(groups) | {v.key for v in vam.commercial_routes}
     evidence = build_all_evidence(sorted(keys), index, cfg)
     return BuildInputs(plan=plan, groups=groups, gaps=gaps, vamsys=vam, index=index, evidence=evidence,
-                       airport_names=dict(extras.get("airport_names") or {}), source=source,
-                       last_fetch=str(extras.get("last_fetch") or ""))
+                       airport_names={k: name for k, (_, name) in catalog.info.items() if name} if catalog else {},
+                       source=source,
+                       last_fetch=str(extras.get("last_fetch") or ""), aliases=aliases)
 
 
 def run_reconcile(cfg: "Config", inp: BuildInputs, *, vamsys=None, now: int | None = None) -> BuildResult:
     res = reconcile(cfg, inp.plan, inp.groups, inp.gaps, vamsys or inp.vamsys, inp.evidence, inp.index, now=now,
-                    airport_names=inp.airport_names)
+                    airport_names=inp.airport_names, aliases=inp.aliases)
     res.meta.fr24_last_fetch = inp.last_fetch
     if inp.source != "store":
         res.meta.warnings.append(f"FR24 数据源为 {inp.source}（fr24_cache.db 不可用）")

@@ -99,6 +99,7 @@ class ObsIndex:
     dropped: dict[str, int] = field(default_factory=dict)  # drop reason -> count (report)
     number_prefix: str = "CA"
     search_numbers: frozenset[str] = frozenset()        # numbers/callsigns known only from the search index
+    alias_routes: dict[str, set[RouteKey]] = field(default_factory=dict)
 
     def number_of(self, o: Obs) -> str:
         """Published number, else derived from the callsign (callsign-first matching)."""
@@ -136,16 +137,19 @@ def source_kind(source: str | None) -> str:
     return s.split(":", 1)[0] if s else ""
 
 
+def _airport_code(icao: str | None, iata: str | None, iata_to_icao: Mapping[str, str]) -> str | None:
+    code = _u(icao)
+    if code:
+        return code
+    ia = _u(iata)
+    return iata_to_icao.get(ia, ia) if ia else None
+
+
 def normalize_airport(icao: str | None, iata: str | None, *, alias: Mapping[str, str],
                       iata_to_icao: Mapping[str, str]) -> str | None:
     """Prefer ICAO, else map IATA->ICAO (else keep IATA); then apply VAMSYS alias. None if both empty."""
-    code = _u(icao)
-    if not code:
-        ia = _u(iata)
-        if not ia:
-            return None
-        code = iata_to_icao.get(ia, ia)
-    return alias.get(code, code)
+    code = _airport_code(icao, iata, iata_to_icao)
+    return alias.get(code, code) if code else None
 
 
 def is_actual_row(row: Mapping[str, Any]) -> bool:
@@ -293,6 +297,7 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
     i2i = build_iata_to_icao(rows, iata_to_icao)
     ctx = build_attribution_context(cfg, rows, cao_numbers=cao_numbers, search_index=search_index)
     alias = cfg.airport_alias
+    alias_routes: dict[str, set[RouteKey]] = defaultdict(set)
     season_start = cfg.season_start_ts
     dropped: dict[str, int] = defaultdict(int)
     fetched_n = {_u(n) for n in fetched_numbers}
@@ -333,9 +338,9 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
             dropped["non_target"] += 1
             continue
         op, cs, num, op_src = res
-        orig = normalize_airport(r.get("origin_icao"), r.get("origin_iata"), alias=alias, iata_to_icao=i2i)
-        dest = normalize_airport(r.get("dest_icao"), r.get("dest_iata") or r.get("destination_iata"),
-                                 alias=alias, iata_to_icao=i2i)
+        raw_o = _airport_code(r.get("origin_icao"), r.get("origin_iata"), i2i)
+        raw_d = _airport_code(r.get("dest_icao"), r.get("dest_iata") or r.get("destination_iata"), i2i)
+        orig, dest = alias.get(raw_o, raw_o), alias.get(raw_d, raw_d)
         if not orig or not dest:
             dropped["missing_airport"] += 1
             continue
@@ -349,6 +354,9 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
         fid = str(r.get("id") or "").strip() or None
         fid_key = None if (fid and fid.startswith("nid:")) else fid   # synthetic store ids are not FR24 ids
         dk = (cs or num, orig, dest, _int(r.get("sched_dep")) or ev_ts)
+        for raw, code in ((raw_o, orig), (raw_d, dest)):
+            if raw != code:
+                alias_routes[raw].add((op, cs, orig, dest))
         if fid_key:
             if fid_key in seen_ids:
                 dropped["duplicate"] += 1
@@ -382,7 +390,7 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
                    pre_by_key=defaultdict(list), pre_by_number_od=defaultdict(list), pre_by_callsign=defaultdict(list),
                    fetched_numbers=frozenset(), fetched_callsigns=frozenset(), latest_ts=latest,
                    recent_start_ts=recent_start, season_start_ts=season_start, ctx=ctx, dropped=dict(dropped),
-                   number_prefix=cfg.number_prefix)
+                   number_prefix=cfg.number_prefix, alias_routes=dict(alias_routes))
     for o in obs:
         n = idx.number_of(o)
         if o.window == "season":

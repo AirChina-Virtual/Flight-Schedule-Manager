@@ -31,6 +31,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
@@ -102,6 +103,13 @@ class StoreStats:
     fetches_by_kind: dict[str, int] = field(default_factory=dict)
     targets_by_priority: dict[str, int] = field(default_factory=dict)
     stale_targets: int = 0               # targets whose TTL has expired (per cfg.fetch)
+
+
+@dataclass(slots=True)
+class AirportCatalog:
+    info: dict[str, tuple[str, str]]      # ICAO -> (IATA, name)
+    iata_to_icao: dict[str, str]          # observation lookup, not proof of a unique VAMSYS airport
+    used: set[str]                        # ICAOs actually used, including resolved IATA-only endpoints
 
 
 def _now() -> int:
@@ -391,25 +399,40 @@ class FR24Store:
         self.conn.execute("INSERT OR REPLACE INTO airport_info(icao, iata, name) VALUES (?,?,?)",
                           (str(icao).strip().upper(), str(iata or "").strip().upper(), str(name or "").strip()))
 
-    def airport_info(self) -> dict[str, tuple[str, str]]:
-        """icao -> (iata, name)."""
-        return {r["icao"]: (r["iata"] or "", r["name"] or "") for r in self.conn.execute("SELECT * FROM airport_info")}
+    def airport_info(self, *, observed: Iterable[tuple] = ()) -> dict[str, tuple[str, str]]:
+        """ICAO -> (IATA, name). For alias resolution, fill missing IATAs only from unanimous FR24 code pairs."""
+        info = {r["icao"]: (r["iata"] or "", r["name"] or "") for r in self.conn.execute("SELECT * FROM airport_info")}
+        seen = defaultdict(set)
+        for ia, ic, _ in observed:
+            if ic and ia:
+                seen[ic].add(ia)
+        for ic, iatas in seen.items():
+            iata, name = info.get(ic, ("", ""))
+            if not iata and len(iatas) == 1:
+                info[ic] = (next(iter(iatas)), name)
+        return info
 
     def iata_to_icao(self) -> dict[str, str]:
         """IATA -> ICAO built from airport_info and flight_rows (orig/dest pairs; most frequent pair wins)."""
-        out: dict[str, str] = {}
-        for r in self.conn.execute("SELECT icao, iata FROM airport_info WHERE iata IS NOT NULL AND iata != ''"):
-            out[r["iata"]] = r["icao"]
+        return self.airport_catalog().iata_to_icao
+
+    def airport_catalog(self) -> AirportCatalog:
+        """Read the same compact endpoint inventory for build and status; no per-flight objects needed."""
         q = """SELECT iata, icao, sum(n) AS n FROM (
                  SELECT orig_iata AS iata, orig_icao AS icao, count(*) AS n FROM flight_rows
-                   WHERE orig_iata IS NOT NULL AND orig_icao IS NOT NULL GROUP BY 1, 2
+                   GROUP BY 1, 2
                  UNION ALL
                  SELECT dest_iata, dest_icao, count(*) FROM flight_rows
-                   WHERE dest_iata IS NOT NULL AND dest_icao IS NOT NULL GROUP BY 1, 2)
+                   GROUP BY 1, 2)
                GROUP BY iata, icao ORDER BY n DESC, icao"""
-        for r in self.conn.execute(q):
-            out.setdefault(r["iata"], r["icao"])
-        return out
+        pairs = list(self.conn.execute(q))
+        i2i = {r["iata"]: r["icao"] for r in self.conn.execute(
+            "SELECT iata, icao FROM airport_info WHERE iata IS NOT NULL AND iata != ''")}
+        for ia, ic, _ in pairs:
+            if ia and ic:
+                i2i.setdefault(ia, ic)
+        used = {c for ia, ic, _ in pairs if (c := ic or i2i.get(ia))}
+        return AirportCatalog(self.airport_info(observed=pairs), i2i, used)
 
     # ---- aux
     def get_meta(self, key: str) -> str | None:

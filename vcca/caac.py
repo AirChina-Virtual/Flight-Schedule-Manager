@@ -242,9 +242,11 @@ def group_legs(legs: Iterable[PlanLeg], alias: dict[str, str] | None = None) -> 
     return out
 
 
-def detect_rotation_gaps(legs: Iterable[PlanLeg], number_prefix: str = "CA") -> dict[RouteKey, RotationGap]:
+def detect_rotation_gaps(legs: Iterable[PlanLeg], number_prefix: str = "CA",
+                         alias: dict[str, str] | None = None) -> dict[RouteKey, RotationGap]:
     """Odd number N ends at X, N+1 starts at Y, X != Y -> missing foreign leg X->Y under N's callsign
-    (e.g. CAO3155 ESSA->EBLG). Single-day legs are ignored. Key = (op, out_callsign, X, Y), plan codes."""
+    (e.g. CAO3155 ESSA->EBLG). Compare canonical codes before deciding two airports differ."""
+    alias = alias or {}
     by_num: dict[str, list[PlanLeg]] = defaultdict(list)
     for l in legs:
         if not l.single_day:
@@ -258,8 +260,8 @@ def detect_rotation_gaps(legs: Iterable[PlanLeg], number_prefix: str = "CA") -> 
         ret_legs = by_num.get(f"{number_prefix}{int(m.group(1)) + 1}")
         if not ret_legs:
             continue
-        out_end = {l.dest for l in out_legs} - {l.orig for l in out_legs}
-        ret_start = {l.orig for l in ret_legs} - {l.dest for l in ret_legs}
+        out_end = {alias.get(l.dest, l.dest) for l in out_legs} - {alias.get(l.orig, l.orig) for l in out_legs}
+        ret_start = {alias.get(l.orig, l.orig) for l in ret_legs} - {alias.get(l.dest, l.dest) for l in ret_legs}
         if len(out_end) != 1 or len(ret_start) != 1 or out_end == ret_start:
             continue
         x, y = next(iter(out_end)), next(iter(ret_start))

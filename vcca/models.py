@@ -798,6 +798,10 @@ class RunMeta:
     counts: dict[str, int] = field(default_factory=dict)           # category -> count
     warnings: list[str] = field(default_factory=list)
 
+    airport_aliases: list[dict] = field(default_factory=list)
+    alias_conflicts: list[dict] = field(default_factory=list)
+    alias_route_counts: dict[str, int] = field(default_factory=dict)
+
     def to_dict(self) -> dict:
         return _jsonable(dataclasses.asdict(self))
 
