@@ -72,8 +72,16 @@ function seBar(se){if(!se)return '<span class="muted small">—</span>';var h=[]
 function rzKind(z){return String(z).split(/[（(：:]/)[0].replace(/FR24/g,"\u0001").replace(/\d+(?:[:.\/-]\d+)*/g,"…").replace(/\u0001/g,"FR24").trim()||String(z);}
 /* label of a reason code (filter option) from one of its texts: bracketed parameters dropped, then as rzKind.
    RKZH names the codes whose text leads with a parameter (field name, fleet rule, airport) or a bare "注意". */
-var RKZH={FIELD_CHANGED:"字段需调整",FLEET_GRADE_WARNING:"机型与飞行区等级不符",FLEET_MISSING:"机队需补齐",UNRATED_AIRPORT:"机场未定级，暂按窄体池"};
+var RKZH={FIELD_CHANGED:"字段需调整",FLEET_GRADE_WARNING:"机型与飞行区等级不符",FLEET_MISSING:"机队需补齐",UNRATED_AIRPORT:"机场未定级，暂按窄体池",GUARD_DOWNGRADED:"兜底降级"};
 function rkLabel(c,z){return RKZH[c]||rzKind(String(z).replace(/（[^）]*）|\([^)]*\)|\[[^\]]*\]/g,""));}
+/* guard rules (判定逻辑优化 §4 C2): rule -> [short meaning, kind, pill class]. I1 downgrades a create, I2–I5 are
+   program errors, I6 only warns. guardHits(g) -> [[rule, n]] of the rules that fired; g null = run not checked. */
+var GUARD={I1:["新增门槛","已降级","warn"],I2:["机场","程序错误","bad"],I3:["停用依据","程序错误","bad"],I4:["去向闭合与幂等","程序错误","bad"],
+ I5:["保持与改动依据","程序错误","bad"],I6:["同日重复","警告","warn"]};
+function guardN(v){return v==null?0:typeof v==="number"?v:(v.n||0);}
+function guardHits(g){return g?Object.keys(GUARD).filter(function(k){return guardN(g[k]);}).map(function(k){return [k,guardN(g[k])];}):[];}
+/* a guard finding in meta.warnings: "I6 重复班次 [CCA CCA1109 ZBAA ZBXH]：…" */
+var GUARD_RE=/^(I[1-6]) (程序错误|兜底降级|重复班次) \[/;
 
 /* weekdays: "1.3.5.7" -> {0:1,2:1,...}; chips(cls) draws one chip per day with a class (dk dn dd da dx) */
 function fdset(s){var o={};for(var i=0;i<7;i++)if(s&&s.charAt(i)&&s.charAt(i)!==".")o[i]=1;return o;}
@@ -110,9 +118,14 @@ var CATALL={};Object.keys(D.cat_zh||{}).forEach(function(k){CATALL[k]=D.cat_zh[k
 var HASRK=ROWS.some(function(r){return r.rk&&r.rk.length;}),RKNAME={};
 var CSVNAME={};(D.csv||[]).forEach(function(c){if(c.key)CSVNAME[c.key]=c.name;});
 var DET=D.detail||null,detP=null,allWeeks=false,moreOpen=false,shown=PAGE,list=[];
-var st={tab:"all",q:"",op:"",ev:"",conf:"",ss:"",rz:"",chg:"",gap:"",sort:"",desc:"",sel:""};
+var st={tab:"all",q:"",op:"",ev:"",conf:"",ss:"",rz:"",chg:"",gap:"",gd:"",sort:"",desc:"",sel:""};
 (function(s){if(!s)return;if(s.indexOf("=")<0){st.tab=s;return;}new URLSearchParams(s).forEach(function(v,k){if(k in st)st[k]=v;});})(
  opts.state||(opts.hash?decodeURIComponent((location.hash||"").slice(1)):""));
+/* guard: the rules that fired, their route keys, their warning texts (kept out of the top note) */
+var G=D.guard||null,GH=guardHits(G),GW={},GKEY={},TOPW=[];
+(S.warnings||[]).forEach(function(w){var m=G&&GUARD_RE.exec(w);if(m)(GW[m[1]]=GW[m[1]]||[]).push(w);else TOPW.push(w);});
+if(st.gd&&!(G&&G[st.gd]))st.gd="";
+function guardKeys(k){if(!GKEY[k]){var o={};((G&&G[k]&&G[k].keys)||[]).forEach(function(x){o[x.join("|")]=1;});GKEY[k]=o;}return GKEY[k];}
 var cols;
 function loadCols(){var s=null;try{s=JSON.parse(store("vcca-cols"));}catch(e){}cols=COLS.filter(function(c){return Array.isArray(s)?s.indexOf(c[0])>=0:c[2];});}
 loadCols();
@@ -138,9 +151,13 @@ var box=document.createElement("div");box.className="vr"+(opts.header?"":" embed
 box.innerHTML=(opts.header?'<header class="vr-head"><div style="flex:1;min-width:240px"><h1>航季计划 · '+esc(M.season_label)+' 重算结果</h1><div class="muted small">'+
  "航季 "+esc(M.season)+" · 计算 "+esc(D.meta_fmt.generated_at)+" · 生效 "+esc(D.meta_fmt.effective_time)+" · VAMSYS revision "+esc(M.vamsys_revision)+
  " · FR24 "+esc(M.fr24_rows)+" 行，最新航班 "+esc(D.meta_fmt.fr24_latest)+'</div></div><button type="button" class="btn sm" data-act="theme"></button></header>':"")+
- '<div class="vr-wrap">'+(S.warnings&&S.warnings.length?'<div class="note warn">'+icon("warn")+"<div>"+S.warnings.map(esc).join("<br>")+"</div></div>":"")+
+ '<div class="vr-wrap">'+guardNote()+(TOPW.length?'<div class="note warn">'+icon("warn")+"<div>"+TOPW.map(esc).join("<br>")+"</div></div>":"")+
  '<div class="vr-chips" role="tablist" aria-label="按结论筛选" data-r="chips"></div><div data-r="view"></div></div>';
 root.innerHTML="";root.appendChild(box);
+/* one line above every tab when a guard rule fired; the summary tab lists the details */
+function guardNote(){if(!GH.length)return "";var bad=GH.some(function(x){return GUARD[x[0]][2]==="bad";});
+ return '<div class="note '+(bad?"bad":"warn")+' vr-gnote">'+icon("warn")+"<div><b>兜底检查：</b>"+GH.map(function(x){return esc(x[0]+" "+GUARD[x[0]][0]+" "+x[1]+" 次（"+GUARD[x[0]][1]+"）");}).join("；")+
+  ' <button type="button" class="btn sm ghost" data-tab="overview">查看</button></div></div>';}
 function $(r){return box.querySelector('[data-r="'+r+'"]');}
 var VIEW=$("view");
 function paintTheme(){var b=box.querySelector('[data-act="theme"]');if(b)b.textContent="主题："+THEME_ZH[getTheme()];}
@@ -203,6 +220,7 @@ function filtered(){
  out=out.filter(function(r){
   if(st.op&&r.op!==st.op||st.ev&&r.st!==st.ev||st.conf&&r.conf!==st.conf||st.chg&&!r.ch.length||st.gap&&!r.gap||st.ss&&(r.ss||"-")!==st.ss)return false;
   if(st.rz&&rzKinds(r).indexOf(st.rz)<0)return false;
+  if(st.gd&&!guardKeys(st.gd)[[r.op,r.cs,r.o,r.d].join("|")])return false;
   if(q.length){var h=hay(r);for(var i=0;i<q.length;i++)if(h.indexOf(q[i])<0)return false;}return true;});
  if(st.sort){var k=st.sort,d=st.desc?-1:1;out=out.slice().sort(function(a,b){var x=sortVal(a,k),y=sortVal(b,k);
   if(typeof x==="number"&&typeof y==="number")return d*(x-y);return d*String(x==null?"":x).localeCompare(String(y==null?"":y),"zh");});}
@@ -224,6 +242,7 @@ function drawTable(){
   select("op","航司")+select("ev","证据",EV)+select("conf","置信度",CONF)+cselect("ss","时段结论",ssOpts())+cselect("rz","原因",rzOpts(),"rzsel")+
   '<button type="button" class="chip" data-t="gap" aria-pressed="'+!!st.gap+'" title="计划里去程或回程缺一段的航线">去回程缺失 <span class="n">'+nGap+"</span></button>"+
   '<button type="button" class="chip" data-t="chg" aria-pressed="'+!!st.chg+'">只看有变更</button>'+
+  (st.gd?'<button type="button" class="chip" data-act="gdclear" aria-pressed="true" title="清除兜底检查筛选">兜底 '+esc(st.gd+" "+GUARD[st.gd][0])+" "+icon("x","sm")+"</button>":"")+
   '<span class="sp"></span><span class="muted small" data-r="cnt"></span>'+
   '<button type="button" class="btn sm" data-act="cols" aria-haspopup="true">显示列</button>'+
   '<button type="button" class="btn sm" data-act="link">复制链接</button>'+
@@ -471,6 +490,8 @@ function onClick(e){
   else if(a==="dense"){store("vcca-dense",store("vcca-dense")?null:"1");$("tbl").classList.toggle("dense",!!store("vcca-dense"));drawCols();}
   else if(a==="link")copyText(location.href).then(function(){flash(b,"链接已复制");},function(){flash(b,"请从地址栏复制");});
   else if(a==="csv")exportCsv();
+  else if(a==="gd"){var k=b.getAttribute("data-gd");st.gd=k;["q","op","ev","conf","ss","rz","chg","gap"].forEach(function(x){st[x]="";});go("all");}
+  else if(a==="gdclear"){st.gd="";drawTable();sync();}
   else if(a==="morerows"){shown+=PAGE*2;fill();}else if(a==="allrows"){shown=list.length;fill();}
   return;}
  var tr=t.closest("tbody tr[data-i]");if(tr&&isTable())openDetail(+tr.getAttribute("data-i"));
@@ -510,8 +531,19 @@ function drawDiff(){
 function section(title,body){return '<section class="card vr-sec"><h3>'+title+"</h3>"+body+"</section>";}
 function grid(head,rows,empty){return rows.length?'<div class="scroll"><table class="tbl"><thead><tr>'+head.map(function(x){return "<th>"+x+"</th>";}).join("")+"</tr></thead><tbody>"+rows.map(function(r){return "<tr>"+r.map(function(c){return "<td"+(String(c).length>40?' class="wrap"':"")+">"+c+"</td>";}).join("")+"</tr>";}).join("")+"</tbody></table></div>":'<div class="pad muted">'+(empty||"无")+"</div>";}
 function dl(rows){return '<dl class="kv">'+rows.map(function(x){return "<dt>"+x[0]+"</dt><dd>"+x[1]+"</dd>";}).join("")+"</dl>";}
+/* guard result (only on checked runs): a pass line, or each rule that fired with its route filter and warnings */
+function guardSec(){
+ if(!G)return "";
+ if(!GH.length)return '<div class="note ok">'+icon("check")+"<div><b>兜底检查通过</b>（I1–I6 均未触发）</div></div>";
+ var rows=GH.map(function(x){var k=x[0],g=GUARD[k],keys=(G[k].keys||[]).length,w=GW[k]||[];
+  return '<div class="vr-grule"><div class="vr-gh"><b class="mono">'+k+"</b><span>"+esc(g[0])+'</span><span class="pill '+g[2]+'">'+esc(g[1])+'</span><span class="mono">'+x[1]+" 次</span>"+
+   '<span class="sp"></span>'+(keys?'<button type="button" class="btn sm" data-act="gd" data-gd="'+k+'">筛出 '+keys+" 条航线"+(keys>=50?"（最多 50）":"")+"</button>":"")+"</div>"+
+   (w.length?"<details><summary>说明（"+w.length+" 条）</summary><ul class=\"reasons\">"+w.map(function(t){return "<li>"+esc(t)+"</li>";}).join("")+"</ul></details>":"")+"</div>";});
+ var quiet=Object.keys(GUARD).filter(function(k){return !guardN(G[k]);});
+ return section("兜底检查",'<div class="pad">'+rows.join("")+(quiet.length?'<div class="muted small" style="margin-top:8px">'+quiet.join("、")+" 未触发。I2–I5 是程序错误，I1 已把不合格的新增降为待观察，I6 只提醒、不改结论。</div>":"")+"</div>");
+}
 function drawOverview(){
- var c=S.closure,h=[];
+ var c=S.closure,h=[guardSec()];
  h.push(section("数据源",dl([["航季",esc(M.season_label)+"（"+esc(M.season_start)+" ~ "+esc(M.season_end)+"）"],["计算时间",esc(D.meta_fmt.generated_at)],["生效时间",esc(D.meta_fmt.effective_time)],
   ["CAAC 计划","目标航司行 "+esc(M.plan_rows)+"，航段 "+esc(M.plan_legs)+"，班号 "+esc(M.plan_numbers)],
   ["VAMSYS","revision "+esc(M.vamsys_revision)+"（StorageRevision "+esc(M.vamsys_storage_revision)+"），航线 "+esc(M.vamsys_routes)+"，商业 "+esc(M.vamsys_commercial_routes)],
@@ -547,5 +579,5 @@ go(st.tab);
 return {destroy:function(){document.removeEventListener("keydown",onKey);box.removeEventListener("click",onClick);box.removeEventListener("change",onChange);root.innerHTML="";}};
 }
 
-global.VccaReport={mount:mount,applyTheme:applyTheme,getTheme:getTheme,setTheme:setTheme,THEMES:THEMES,THEME_ZH:THEME_ZH,CAT:CAT,ICONS:ICONS,icon:icon,esc:esc,store:store,copyText:copyText};
+global.VccaReport={mount:mount,GUARD:GUARD,guardHits:guardHits,isGuardWarning:function(w){return GUARD_RE.test(w);},applyTheme:applyTheme,getTheme:getTheme,setTheme:setTheme,THEMES:THEMES,THEME_ZH:THEME_ZH,CAT:CAT,ICONS:ICONS,icon:icon,esc:esc,store:store,copyText:copyText};
 })(window);

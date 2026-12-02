@@ -51,6 +51,8 @@ font-weight:600;white-space:nowrap;border-block:3px solid transparent}
 .seasonchip{border-radius:999px;height:34px;max-width:220px}
 .seasonchip span{overflow:hidden;text-overflow:ellipsis}
 a.pill.run{text-decoration:none}
+a.pill.gd{text-decoration:none}
+.gdrow{margin:-6px 0 14px}
 .userbtn{padding:0 8px;color:var(--fg)}
 .avatar{width:26px;height:26px;border-radius:50%;background:var(--ink);color:#fff;display:inline-flex;align-items:center;
 justify-content:center;font-size:12px;font-weight:800}

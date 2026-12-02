@@ -183,6 +183,13 @@ text-align:center;font-family:var(--mono);color:var(--muted);min-width:0}
 .vr-sec .scroll{max-height:420px;border-top:1px solid var(--line)}
 .vr-sec .tbl th{position:sticky;top:0}
 .vr-empty{padding:28px;text-align:center;color:var(--muted)}
+/* guard result (summary tab) and its one-line note above every tab */
+.vr-grule{border-top:1px solid var(--line);padding:10px 0}
+.vr-grule:first-child{border-top:0;padding-top:0}
+.vr-gh{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap}
+.vr-grule details{margin-top:6px}
+.vr-grule .reasons{margin-top:6px;overflow-wrap:anywhere}
+.vr-gnote .btn{height:24px;margin-left:4px;color:inherit}
 /* slot evidence: weekday bar (.se), legend (.se-key), code chip (.se-c), per-day grid (.sev-grid); sF..sU / sn = no slot */
 .sF{--s:var(--ok)}.sD{--s:var(--info)}.sM{--s:var(--gold)}.sA{--s:var(--bad)}.sS{--s:#8a6bd1}.sU{--s:light-dark(#b4bbc4,#59616c)}
 .se{display:inline-flex;gap:2px;vertical-align:middle}

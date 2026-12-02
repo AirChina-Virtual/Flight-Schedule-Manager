@@ -49,6 +49,12 @@ function seasonLabel(){var s=S.seasons.filter(function(x){return x.name===S.seas
 function errList(list){return list&&list.length?"<ul>"+list.map(function(e){return "<li>"+esc(e)+"</li>";}).join("")+"</ul>":"";}
 function note(kind,html){return '<div class="note '+kind+'">'+icon(kind==="ok"?"check":kind==="bad"?"error":kind==="warn"?"warn":"info")+"<div>"+html+"</div></div>";}
 function pill(kind,text){return '<span class="pill '+(kind||"")+'">'+text+"</span>";}
+/* guard badge of a run (/api/runs guard = {I1: n, ...} or null): passed, or the rules that fired; links to the summary tab */
+function guardPill(r){var hits=R.guardHits(r.guard);if(!r.guard)return "";
+ if(!hits.length)return '<a class="pill ok gd" href="'+runHref(r.name,"tab=overview")+'" title="兜底检查 I1–I6 均未触发">兜底通过</a>';
+ var bad=hits.some(function(x){return R.GUARD[x[0]][2]==="bad";});
+ return '<a class="pill '+(bad?"bad":"warn")+' gd" href="'+runHref(r.name,"tab=overview")+'" title="'+esc(hits.map(function(x){var g=R.GUARD[x[0]];return x[0]+" "+g[0]+" "+x[1]+" 次（"+g[1]+"）";}).join("；"))+'">兜底 '+
+  hits.map(function(x){return x[0]+"×"+x[1];}).join(" ")+"</a>";}
 function head(title,en,desc,extra){return '<div class="phead"><div style="flex:1;min-width:260px"><h1>'+title+'</h1><span class="eb">'+en+"</span>"+(desc?'<p class="muted">'+desc+"</p>":"")+"</div>"+(extra||"")+"</div>";}
 function h2(title,en){return '<div><h2>'+title+"</h2>"+(en?'<span class="eb">'+en+"</span>":"")+"</div>";}
 /* the dashed route line with a plane at fraction f */
@@ -382,15 +388,19 @@ function drawOverview(P,d,runs,latest,sum_,tok){
   todo("warn",num(review)+" 条航线"+(drop?"建议删减班期":"待确认"),drop?"FR24 显示部分星期未执行，需逐条确认。":flags.map(function(k){return esc(k)+" "+sum_.review_flags[k];}).join(" · "),'<a class="btn sm pri" href="'+runHref(latest.name,"tab=review")+'">逐条确认</a>');}
  if(csvN)todo("warn",csvN+" 个 CSV 待导入 FlightOpsDesk","按 01 → 04 的顺序导入；「待复核」文件确认后再并入。",'<a class="btn sm" href="'+runHref(latest.name)+'">打开结果</a>');
  if(vamsNewer)todo("info","VAMSYS 数据已更新（revision "+esc(rev)+" → "+esc(revNow)+"）","重新计算后核对是否已全部导入。",'<button type="button" class="btn sm" data-job="build">运行计算</button>');
- if(latest)(latest.warnings||[]).forEach(function(w){todo("info",esc(w),"",'<a class="btn sm ghost" href="'+runHref(latest.name,/End Date/.test(w)?"tab=cat:RETIRE_REDUNDANT":"tab=overview")+'">查看</a>');});
+ if(latest)(latest.warnings||[]).filter(function(w){return !latest.guard||!R.isGuardWarning(w);}).forEach(function(w){todo("info",esc(w),"",'<a class="btn sm ghost" href="'+runHref(latest.name,/End Date/.test(w)?"tab=cat:RETIRE_REDUNDANT":"tab=overview")+'">查看</a>');});
  if(latest){var cl=sum_.closure;if(latest.closure_ok)todo("ok","核对通过",cl?"VAMSYS 中 "+num(cl.expected)+" 条航线均有对应结论，无遗漏或重复。":"");
   else todo("bad","去向核账不平",cl?"已决 "+num(cl.decided)+" / 应有 "+num(cl.expected):"",'<a class="btn sm" href="'+runHref(latest.name,"tab=overview")+'">查看</a>');}
+ /* guard findings: one item (their texts are listed on the result's summary tab, not here) */
+ var ghit=latest?R.guardHits(latest.guard):[],gerr=ghit.some(function(x){return R.GUARD[x[0]][2]==="bad";});
+ if(ghit.length)todo(gerr?"bad":"warn",gerr?"兜底检查发现程序错误":"兜底检查有提醒",ghit.map(function(x){return esc(x[0]+" "+R.GUARD[x[0]][0]+" "+x[1]+" 次（"+R.GUARD[x[0]][1]+"）");}).join(" · ")+(gerr?"。I2–I5 不应出现，请先反馈再导入。":""),'<a class="btn sm" href="'+runHref(latest.name,"tab=overview")+'">查看</a>');
  $("#todo").innerHTML=T.join("")||'<div class="todo-i ok"><span class="ti">'+icon("check","bold")+"</span><div><b>没有待处理事项</b></div></div>";
  /* ----- latest result ----- */
  var L=$("#latest");
  if(latest){var counts=latest.counts||{},keys=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];}),total=sum(counts),zh=latest.cat_zh||{},cat=function(k){var c=R.CAT[k]||[k,k,"#7a828c"];return zh[k]?[c[0],zh[k],c[2]]:c;};
   L.innerHTML='<div class="row between">'+h2("最近一次结果","Latest result")+'<span class="muted mono small">'+utcText(utcMs(latest.name))+' UTC</span><span class="sp"></span><a class="btn sm" href="'+runHref(latest.name)+'">打开结果</a></div>'+
    '<div class="stats"><div><span>航线总数</span><b class="mono">'+num(total)+'</b></div><div class="'+(review?"warn":"")+'"><span>待确认</span><b class="mono">'+num(review)+'</b></div><div><span>CSV 导入行</span><b class="mono">'+num(sum(latest.csv_counts))+'</b></div><div><span>核对</span><b class="'+(latest.closure_ok?"okc":"errc")+'">'+(latest.closure_ok?"通过":"不平")+"</b></div></div>"+
+   (latest.guard?'<div class="row small gdrow">'+guardPill(latest)+"</div>":"")+
    '<div class="catbar" role="img" aria-label="各类结论占比">'+keys.map(function(k){return '<i style="flex:'+counts[k]+' 1 0;background:'+cat(k)[2]+'" title="'+esc(cat(k)[1])+" "+counts[k]+'"></i>';}).join("")+"</div><ul class=\"cats\">"+
    keys.map(function(k){return '<li><a href="'+runHref(latest.name,"tab=cat:"+k)+'"><span class="dot" style="background:'+cat(k)[2]+'"></span>'+esc(cat(k)[1])+(k==="CHARTER"||k==="POSITIONING"?' <span class="muted">· 仅报告</span>':"")+'<span class="sp"></span><span class="mono">'+num(counts[k])+"</span></a></li>";}).join("")+"</ul>"+
    (latest.csv.length?'<div class="csvs">'+latest.csv.map(function(n){return '<a class="pill mono'+(n.indexOf("待复核")>=0?" warn":"")+'" href="'+fileUrl(latest.name,n)+'" download>'+esc(n)+"</a>";}).join("")+"</div>":"");
@@ -520,7 +530,7 @@ function pageResults(P,arg,tok,query){if(arg)return pageRun(P,arg,tok,query);
    function stat(label,v,cls){return '<div class="'+(cls||"")+'"><span>'+label+'</span><b class="mono">'+num(v)+"</b></div>";}
    h.push('<article class="card run'+(i===0?" latest":"")+'"><div class="when">'+(i===0?'<span class="pill red">最新</span>':"")+'<span class="mono time">'+utcText(t,false)+"</span><b>"+(dt.getUTCMonth()+1)+" 月 "+dt.getUTCDate()+' 日 · UTC</b><span class="mono muted small">'+esc(r.name)+'</span></div><div class="mid">'+
     (c?'<div class="stats five">'+stat("新增",sum(c,"CREATE"))+stat("调整",c.UPDATE||0)+stat("停用",sum(c,"RETIRE"))+stat("一致",sum(c,"KEEP"))+stat("待确认",r.needs_review||0,r.needs_review?"warn":"")+"</div>":'<div class="muted">'+(r.has_decisions?"已计算，尚未导出。":"没有决策文件，无法浏览结果。")+"</div>")+
-    '<div class="row small">'+(r.closure_ok==null?"":r.closure_ok?pill("ok","核对通过"):pill("bad","核对不平"))+(c?'<span class="muted">CSV 导入行 '+num(csvRows)+(r.csv.length?" · "+r.csv.length+" 个文件":"")+"</span>":"")+(r.warnings||[]).slice(0,1).map(function(w){return '<span class="muted">· '+esc(w)+"</span>";}).join("")+(r.exported_at?'<span class="muted">· 导出 '+utcText(utcMs(r.exported_at),false)+"</span>":"")+"</div>"+
+    '<div class="row small">'+(r.closure_ok==null?"":r.closure_ok?pill("ok","核对通过"):pill("bad","核对不平"))+guardPill(r)+(c?'<span class="muted">CSV 导入行 '+num(csvRows)+(r.csv.length?" · "+r.csv.length+" 个文件":"")+"</span>":"")+(r.warnings||[]).filter(function(w){return !r.guard||!R.isGuardWarning(w);}).slice(0,1).map(function(w){return '<span class="muted">· '+esc(w)+"</span>";}).join("")+(r.exported_at?'<span class="muted">· 导出 '+utcText(utcMs(r.exported_at),false)+"</span>":"")+"</div>"+
     (r.csv.length?'<div class="csvs">'+r.csv.map(function(n){return '<a class="pill mono'+(n.indexOf("待复核")>=0?" warn":"")+'" href="'+fileUrl(r.name,n)+'" download>'+esc(n)+"</a>";}).join("")+"</div>":"")+'</div><div class="act">'+
     (r.has_decisions?'<a class="btn'+(i===0?" pri":"")+'" href="'+runHref(r.name)+'">打开结果</a>':'<a class="btn" href="'+runHref(r.name)+'">查看文件</a>')+(r.has_decisions&&!r.exported?'<button type="button" class="btn sm" data-export="'+esc(r.name)+'">导出</button>':"")+
     '<a class="btn sm" href="api/runs/'+encodeURIComponent(r.name)+"/zip?"+sq()+'" download>下载 zip</a></div></article>');});
