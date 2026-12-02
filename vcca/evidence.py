@@ -309,7 +309,7 @@ def fd5_utc_check(leg: PlanLeg, evidence: Evidence | None, *, tz_offset_min: int
     """Legacy heuristic: |plan block - FR24 block| > 120 and FD5-as-UTC within 20 min of the FR24 bank dep and
     arr within 20 -> suspect (dep from FR24, days = unshifted FD3; see caac.fd5_as_utc_alternative)."""
     ud, ua = leg.utc_dep, leg.utc_arr
-    banks = evidence.banks if evidence else []
+    banks = [b for b in evidence.banks if b.acts] if evidence else []
     if not banks:
         return Fd5Check(False, ud, ua, leg.utc_days, None, None)
     best = min(banks, key=lambda b: _absd(ud, b.mode_dep) + _absd(ua, b.mode_arr))

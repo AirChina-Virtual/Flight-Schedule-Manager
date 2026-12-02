@@ -254,7 +254,8 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
     hits = hits if hits is not None else Counter()
     confirmed = _is_confirmed(evidence)
     ev = evidence if confirmed else None
-    banks: list[Bank] = list(ev.banks) if ev else []
+    # Keep Evidence.banks indices: the report and the pairing code dereference bank_index there.
+    banks = {i: b for i, b in enumerate(ev.banks) if b.acts} if ev else {}
     legs = group.regular_legs or group.legs
     raw, fd5 = _plan_slots_with_fd5(cfg, legs, ev)
 
@@ -264,7 +265,7 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
     for sl in raw:
         c_idx = None
         if banks:
-            bi = min(range(len(banks)), key=lambda i: _d(sl.dep, banks[i].mode_dep) + _d(sl.arr, banks[i].mode_arr))
+            bi = min(banks, key=lambda i: _d(sl.dep, banks[i].mode_dep) + _d(sl.arr, banks[i].mode_arr))
             if _within(th.plan_attach, sl.dep, sl.arr, banks[bi].mode_dep, banks[bi].mode_arr):
                 c_idx = bi
         for g in grouped:
@@ -289,7 +290,7 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
         g["bank"] = g["c_idx"]
         g["how"] = "attach" if g["c_idx"] is not None else ""
         if banks and g["bank"] is None:
-            bi = min(range(len(banks)), key=lambda i: _d(g["dep"], banks[i].mode_dep) + _d(g["arr"], banks[i].mode_arr))
+            bi = min(banks, key=lambda i: _d(g["dep"], banks[i].mode_dep) + _d(g["arr"], banks[i].mode_arr))
             cand = banks[bi]
             if (_within(th.plan_calibrate, g["dep"], g["arr"], cand.mode_dep, cand.mode_arr)
                     or (n_grouped == 1 and cand.acts >= th.time_override_min_acts)):
@@ -309,7 +310,7 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
         g["dep"] = g["plan_dep"] = rep.dep
         g["arr"] = g["plan_arr"] = rep.arr
 
-    total_act_days = frozenset().union(*(b.act_days for b in banks)) if banks else frozenset()
+    total_act_days = frozenset().union(*(b.act_days for b in banks.values()))
     used: set[int] = set()
     out: list[CalibratedSlot] = []
     for g in merged:
@@ -393,7 +394,7 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
     if banks:
         live_v = [v for v in vamsys_routes if v.dep and v.arr and not v.has_end_date]
         slot_banks = [(s, banks[s.bank_index]) for s in out if s.bank_index is not None]
-        for idx in sorted(range(len(banks)), key=lambda i: (-banks[i].acts, -banks[i].obs, i)):
+        for idx in sorted(banks, key=lambda i: (-banks[i].acts, -banks[i].obs, i)):
             cl = banks[idx]
             if idx in used:
                 continue
