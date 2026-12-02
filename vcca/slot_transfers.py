@@ -1,20 +1,21 @@
 """Resolve cross-row claims before emitting the independently importable 02/02b/03/04 files."""
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from itertools import combinations
 
-from . import util_time as ut
 from .models import DecisionCategory as C, ReasonCode as RC
 from .reconcile import CREATE_CATS, _day_shift
 from .slot_actions import covered_by, create_weekdays, current_rate, held, move_labels, scope, sequence, supported, window
 from .slot_history import DAY
 from .slot_inputs import _utc_bound
+from .slot_matching import RADIUS
 
 
 KEPT = {C.KEEP,C.KEEP_UNPLANNED,C.UPDATE}
 
 
-def operated(row,t,cfg,eff,*,bound_plan=False):
-    """Effective service dates of the CSV/library clock. Start Date matters for import, not historical evidence."""
+def departures(row,t,cfg,eff,*,bound_plan=False):
+    """Effective UTC departures. Start Date matters for import, not historical evidence."""
     w = window(t,row.slot.window)
     try:
         lo = max(eff,_utc_bound(t.start_date,cfg.season_start_ts))
@@ -22,13 +23,25 @@ def operated(row,t,cfg,eff,*,bound_plan=False):
     except (ValueError,OverflowError):
         # With unknown dates the ID cannot guarantee a handoff, but it could still occupy this day.
         if bound_plan:
-            return {}
+            return []
         lo,hi = eff,cfg.season_end_ts
     if bound_plan:
         w = replace(w,start=max(lo,w.start),end=min(hi,w.end))
     else:
         w = replace(w,start=lo,end=min(hi,cfg.season_end_ts),periods=())
-    return {service:(pair[0]//DAY+3)%7 for service,pair in w.occurrences(w.end,cfg.plan_tz_offset_min*60)}
+    return [dep for _,(dep,_) in w.occurrences(w.end,0)]
+
+
+def operated(row,t,cfg,eff,*,bound_plan=False):
+    offset = cfg.plan_tz_offset_min*60
+    return {(dep+offset)//DAY:(dep//DAY+3)%7 for dep in departures(row,t,cfg,eff,bound_plan=bound_plan)}
+
+
+def close_pairs(left,right):
+    """Indices of departures in the same matching window; both lists are sorted UTC times."""
+    for i,t in enumerate(left):
+        for j in range(bisect_left(right,t-RADIUS),bisect_right(right,t+RADIUS)):
+            yield i,j
 
 
 def settle(rows,cfg,cutoff,effective):
@@ -53,28 +66,27 @@ def settle(rows,cfg,cutoff,effective):
         if len(active_rows)<2:
             return
         denied = {}
-        schedules = {r:operated(r,t,cfg,eff) for r,t in active_rows}
+        schedules = {r:departures(r,t,cfg,eff) for r,t in active_rows}
         for (a,ta),(b,tb) in combinations(active_rows,2):
             def introduced(r,t,wd):
                 cur = r.d.current
                 return not cur or ((t.dep,t.arr)!=(cur.dep,cur.arr) or wd not in cur.days
                                    or bool(cur.end_date and not t.end_date))
             def support(r,t,wd):
-                shift = (ut.parse_hhmm(t.dep)*60+cfg.plan_tz_offset_min*60)//DAY
-                return {day+shift:f.fid for day,f in r.samples(t,cfg).get(wd,{}).values()}
+                return sorted((f.clock_dep,f.fid) for _,f in r.samples(t,cfg).get(wd,{}).values())
             def compare(ta,sa,tb,sb):
-                for aw,bw in {(sa[s],sb[s]) for s in sa.keys() & sb.keys()}:
+                for aw,bw in {((sa[i]//DAY+3)%7,(sb[j]//DAY+3)%7) for i,j in close_pairs(sa,sb)}:
                     changes = [(r,w) for r,t,w in ((a,ta,aw),(b,tb,bw)) if introduced(r,t,w)]
                     if changes:
                         x,y = support(a,ta,aw),support(b,tb,bw)
-                        if not any(x[s]!=y[s] for s in x.keys() & y.keys()):
+                        if not any(x[i][1]!=y[j][1] for i,j in close_pairs([t for t,_ in x],[t for t,_ in y])):
                             for r,w in changes:
                                 denied.setdefault(r,set()).add(w)
             compare(ta,schedules[a],tb,schedules[b])
             if a.d.current and ta!=a.d.current and (b.d.category in CREATE_CATS or a.d.needs_review or a.absent_days):
-                compare(a.d.current,operated(a,a.d.current,cfg,eff),tb,schedules[b])
+                compare(a.d.current,departures(a,a.d.current,cfg,eff),tb,schedules[b])
             if b.d.current and tb!=b.d.current and (a.d.category in CREATE_CATS or b.d.needs_review or b.absent_days):
-                compare(ta,schedules[a],b.d.current,operated(b,b.d.current,cfg,eff))
+                compare(ta,schedules[a],b.d.current,departures(b,b.d.current,cfg,eff))
         for r,days in denied.items():
             d,t = r.d,r.d.target
             d.add_reason(RC.SLOT_CONFLICT,review=True,scope=scope(days))
@@ -96,6 +108,13 @@ def settle(rows,cfg,cutoff,effective):
                     d.target = replace(t,dep=cur.dep,arr=cur.arr,days=cur.days,end_date=cur.end_date)
                 else:
                     d.target = replace(t,days=frozenset(keep|cur.days.intersection(days)))
+                for reason in list(d.reasons):
+                    if reason.code==RC.WEEKDAY_ADDED:
+                        new = d.target.days & set(reason.params["new"])
+                        if new - set(reason.params["old"]):
+                            reason.params["new"] = sorted(new)
+                        else:
+                            d.reasons.remove(reason)
         return bool(denied)
 
     # Test coverage at the *final* clock, not at the guessed calibration used to pair the rows.
@@ -176,7 +195,9 @@ def settle(rows,cfg,cutoff,effective):
             if len(options)==1:
                 other,t,w,already = options[0]
                 # A third retained or proposed operation on these dates would make the handoff ambiguous.
-                if not any(t3 and source_dates & operated(third,t3,cfg,eff).keys()
+                offset = cfg.plan_tz_offset_min*60
+                receiving = [dep for dep in departures(other,t,cfg,eff,bound_plan=True) if (dep+offset)//DAY in source_dates]
+                if not any(t3 and next(close_pairs(receiving,departures(third,t3,cfg,eff)),None) is not None
                            for third in rows if third not in (r,other)
                            for t3 in (active(third),third.d.current if third.d.needs_review or third.absent_days else None)):
                     added = w not in other.d.target.days

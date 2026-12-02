@@ -110,7 +110,7 @@ class Safety(unittest.TestCase):
         self.assertEqual((d.slot_evidence["status"],d.category),("absent",C.HOLD))
         self.assertIn("FLEET_PROOF_REVIEW",d.review_flags)
 
-    def test_existing_end_date_keeps_optional_04_out_until_it_expires(self):
+    def test_an_ending_id_fourteen_hours_away_does_not_block_04(self):
         h = proof([5,12,19])
         # 14:00 is outside the 12h candidate window of 00:00, but on the same service day.
         fs = fly("05:00",{1},end=(2026,12,3)) + fly("14:00",{3},start=(2026,11,26),end=(2026,12,3))
@@ -119,7 +119,8 @@ class Safety(unittest.TestCase):
         res = result([plan("05:00",{1})],[lib(1,"05:00",{1}),lib(2,"00:00",{3},end_date="2026-12-17")],fs,h)
         old = next(d for d in res.decisions if d.vroute_id=="2")
         self.assertEqual((old.category,old.changes),(C.RETIRE,[]))
-        self.assertFalse([d for d in res.decisions if d.csv_file=="04_routes_create" and d.target.callsign==CS])
+        new, = [d for d in res.decisions if d.csv_file=="04_routes_create" and d.target.callsign==CS]
+        self.assertEqual((new.target.dep,new.target.days),("14:00",{3}))
 
     def test_one_moved_and_one_historical_on_time_flight_do_not_prove_a_move(self):
         fs = fly("08:00",{1})+fly("08:35",{2,4})
