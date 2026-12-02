@@ -5,10 +5,15 @@ from collections import defaultdict
 RADIUS = 12 * 3600
 
 
-def within(dep, arr, flight, tolerance):
-    return (abs(dep-flight.clock_dep)<=tolerance[0]*60 and
-            (abs(arr-flight.clock_arr)<=tolerance[1]*60 if flight.clock_arr is not None
-             else flight.admitted==(dep,arr)))
+def within(dep, arr, flight, tolerance, *, library=False):
+    """A projected arrival can distinguish slots, but cannot refute a library clock."""
+    if abs(dep-flight.clock_dep)>tolerance[0]*60:
+        return False
+    if library and flight.projected_arr is not None:
+        return True
+    if flight.clock_arr is None:
+        return flight.admitted==(dep,arr)
+    return abs(arr-flight.clock_arr)<=tolerance[1]*60
 
 
 def _minimum(matrix):
@@ -62,7 +67,8 @@ def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False
         anchors = occ.anchors()
         candidates = {f for dep,_ in anchors for f in ordered[bisect_left(times,dep-RADIUS):bisect_right(times,dep+RADIUS)]}
         if in_tolerance_only or occ.positive_only:
-            candidates = {f for f in candidates if any(within(d,a,flights[f],tolerance) for d,a in anchors)}
+            candidates = {f for f in candidates if any(within(d,a,flights[f],tolerance,
+                          library=occ.library and (d,a)==(occ.own,occ.own_arr)) for d,a in anchors)}
         if candidates:
             edges[i] = candidates
             for f in candidates:
@@ -89,16 +95,19 @@ def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False
         cols = sorted(cols)
         n, m = len(rows), len(cols)
         k = min(n, m)
-        # A single extra in-tolerance pair beats every possible gain in cardinality and distance.
+        # Original library clocks go first. Among those original departures the
+        # full pair can distinguish rivals; a paired plan cannot steal their flight.
         unit = k * RADIUS + 1
         bonus = (k+1)*unit
+        pair_bonus = (k+1)*bonus
         matrix = []
         for i in rows:
             occ = occurrences[i]
             anchors = occ.anchors()
             matrix.append([(min(abs(flights[f].clock_dep-d) for d,_ in anchors) - unit
                             - bonus * any(within(d,a,flights[f],tolerance) for d,a in anchors)
-                            - (k+1)*bonus * (occ.library and within(occ.own,occ.own_arr,flights[f],tolerance)))
+                            - pair_bonus * (occ.library and within(occ.own,occ.own_arr,flights[f],tolerance,library=True))
+                            - (k+1)*pair_bonus * (occ.library and within(occ.own,occ.own_arr,flights[f],tolerance)))
                            if f in edges[i] else bonus for f in cols] + [0]*n)
         optimum, choice, u, v = _minimum(matrix)
         for r, j in enumerate(choice):
@@ -107,7 +116,7 @@ def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False
                 if c >= m:
                     return None
                 a = flights[cols[c]]
-                return a.clock_dep, a.clock_arr, a.dep, a.seen
+                return a.clock_dep, a.clock_arr, a.dep, a.seen, a.projected_arr is not None
             if j < m:
                 claims[i] = cols[j]
                 reserved.add(cols[j])

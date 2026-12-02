@@ -33,16 +33,18 @@ class Row:
     deferred_days: set = field(default_factory=set)
     absent_days: set = field(default_factory=set)
 
-    def samples(self, t, cfg):
+    def samples(self, t, cfg, *, retained_clock=False):
         """Evidence at the proposed clock pair, keyed by its *scheduled* UTC weekday."""
         w = window(t, self.slot.positive_window or self.slot.window)
         out = defaultdict(dict)
         if w.dep is None or w.arr is None:
             return out
+        cur = self.d.current
+        library = retained_clock or bool(cur and cur.key==t.key and (t.dep,t.arr)==(cur.dep,cur.arr))
         for service, f in self.claims:
             day = (f.clock_dep - w.dep*60 + DAY//2)//DAY
             dep = day*DAY + w.dep*60
-            if w.active(dep) and within(dep, dep + ((w.arr-w.dep)%1440)*60, f, cfg.thresholds.plan_attach):
+            if w.active(dep) and within(dep,dep+((w.arr-w.dep)%1440)*60,f,cfg.thresholds.plan_attach,library=library):
                 out[(day+3)%7][f.fid] = (day, f)
         return out
 
@@ -314,6 +316,15 @@ def move_labels(e, wd=None):
 
 def finish(row, cfg, cutoff):
     d, cur = row.d, row.d.current
+    # 03 imports a whole row. Show a retained arrival's precision change explicitly
+    # when a separately established weekday update already needs that row.
+    rounded_arr = False
+    if (cur and d.category in (C.KEEP,C.KEEP_UNPLANNED,C.UPDATE) and d.target.days!=cur.days
+            and (d.target.dep,d.target.arr)==(cur.dep,cur.arr) and cur.arr):
+        arr = ut.fmt_hm(ut.round_ts(ut.parse_hhmm(cur.arr)*60,5)//60)
+        if arr!=cur.arr:
+            rounded_arr = True
+            d.target = replace(d.target,arr=arr)
     # A handoff or a moved bank can change the target after the original assignment.
     # Keep the original weekday grid; count the same owned flights at the actual import target.
     t = row.proposal if d.category in (C.HOLD,C.WATCH_PLAN) else d.target
@@ -324,7 +335,7 @@ def finish(row, cfg, cutoff):
     if not different or d.category in RETIRE_CATS:
         d.slot_evidence.pop("target",None)
     elif t.key==row.proposal.key and (not cur or cur.key==t.key):
-        fs = row.samples(t,cfg)
+        fs = row.samples(t,cfg,retained_clock=rounded_arr)
         recent = cutoff-cfg.thresholds.recent_window_days*DAY if cutoff else float("inf")
         d.slot_evidence["target"] = {"dep":t.dep, "arr":t.arr, "days":{
             str(w): {"acts":len(fs[w]), "recent":sum(f.dep>=recent for _,f in fs[w].values())}

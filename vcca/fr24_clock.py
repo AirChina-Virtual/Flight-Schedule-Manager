@@ -7,7 +7,7 @@ def published_arrival(sched_dep, sched_arr):
     if not sched_dep or sched_dep <= 0 or not sched_arr or sched_arr <= 0 or sched_dep % 300 or sched_arr % 300:
         return None
     block = (sched_arr - sched_dep) % 86400
-    if block > 20 * 3600:
+    if not 0 < block <= 20 * 3600:
         return None
     return sched_arr if sched_arr - sched_dep == block else sched_dep + block
 

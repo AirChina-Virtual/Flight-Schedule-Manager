@@ -228,6 +228,23 @@ def bank_pair(f, th):
     return tuple(t//60%1440 for t in bank_times(f.sched_dep,f.dep,f.clock_arr,th.real_time_round_min))
 
 
+def projected_members(bank, flights, th, *, at_clock=False):
+    """Flights with inferred arrivals only, at the proposed clock or across its whole cluster."""
+    dep,arr = ut.parse_hhmm(bank.mode_dep),ut.parse_hhmm(bank.mode_arr)
+    members = []
+    for f in flights:
+        pair = bank_pair(f,th)
+        if pair is None:
+            continue
+        dd,da = _diff(dep,pair[0]),_diff(arr,pair[1])
+        close = max(dd,da)<=th.time_tolerance_min if at_clock else th.bank_merge_ok(dd,da)
+        if close:
+            if f.projected_arr is None:
+                return []
+            members.append(f)
+    return members
+
+
 def _banks(flights, th):
     """Cluster only actual flights. Preserve scheduled minutes; round observed clocks on fallback."""
     pairs = [bank_pair(f,th) for f in flights]
@@ -363,7 +380,7 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
             if on and len(current)-len(on)>=th.time_override_min_acts:
                 last_on = max(on,key=lambda r:r.flight.clock_dep)
                 later = [r for r in current if r.flight.clock_dep>last_on.flight.clock_dep]
-                if (last_on.flight.sched_dep is not None and last_on.flight.sched_arr is not None
+                if (last_on.flight.sched_dep is not None
                         and len(later)>=th.time_override_min_acts and scheduled_move(later,th,published_only=True) is not None):
                     evidence = later
             changes = {r.bank for r in evidence if r.code == "M"}
@@ -492,7 +509,8 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
     occs, plans = _expand(slots, horizon, offset)
     coverage = coverage or Coverage(history, visits, key[0], cfg, cutoff)
     scheduled = {(o.row,o.service) for o in occs}
-    extra = [Occurrence(i,day,dep,arr,None,None)
+    extra = [Occurrence(i,day,dep,arr,dep,arr,library=bool(s.rid and
+                        (s.target.dep,s.target.arr)==(s.window.dep,s.window.arr)))
              for i,s in enumerate(slots) if s.target and not s.candidate
              for day,(dep,arr) in s.target.occurrences(horizon,offset)
              if (i,day) not in scheduled and any(w.active(dep) for w in
@@ -506,7 +524,8 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
         n = len(occs)
         # A global optimum using only complete pairs may have put an off-time flight on this ID.
         # A uniquely on-time departure wins instead; return the displaced flight to the matching graph.
-        on_time = {i for i,f in claims.items() if within(*occs[i].anchors()[0],flights[f],tolerance)}
+        on_time = {i for i,f in claims.items() if within(*occs[i].anchors()[0],flights[f],tolerance,
+                                                         library=occs[i].library)}
         won,unclear,reserved = departure_claims(occs+extra,flights,incomplete,sorted(available),
                                                on_time|ambiguous|{n+i for i in added},cfg)
         # A complete match at a paired plan time only yields to the ID's original clock.
@@ -579,7 +598,8 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
                 w = s.target
                 t = w.on_service_day(o.service, offset)
                 if (t is not None and (not s.rid or s.window.active(t))
-                        and within(t, t+((w.arr-w.dep)%1440)*60, flight, cfg.thresholds.plan_attach)):
+                        and within(t, t+((w.arr-w.dep)%1440)*60, flight, tolerance,
+                                   library=bool(s.rid and (w.dep,w.arr)==(s.window.dep,s.window.arr)))):
                     count_target(o.row, _weekday(t//DAY), f)
         if o.own is None:
             continue
@@ -589,7 +609,7 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
             if flight.clock_arr is None and flight.admitted != (o.own,o.own_arr):
                 r = DayResult(o,"U",seen,flight=flight,reason="arrival_unknown")
             else:
-                code = "F" if within(o.own, o.own_arr, flight, cfg.thresholds.plan_attach) else "M"
+                code = "F" if within(o.own,o.own_arr,flight,tolerance,library=o.library) else "M"
                 r = DayResult(o,code,seen,flight=flight,bank=modes[f])
         elif i in ambiguous:
             r = DayResult(o,"U",latest,reason="ambiguous_assignment")

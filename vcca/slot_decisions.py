@@ -8,7 +8,7 @@ from . import util_time as ut
 from .models import Bank, DecisionCategory as C, EvidenceState as S, ReasonCode as RC
 from .reconcile import _callsign_ok, _day_shift, calibrate_slots, pair_slots
 from .slot_actions import Row, finish, initial, window
-from .slot_evidence import Allocation, Coverage, Slot, Window, _banks, _possible, bank_pair, evaluate_route
+from .slot_evidence import Allocation, Coverage, Slot, Window, _banks, _possible, bank_pair, evaluate_route, projected_members
 from .slot_history import DAY
 from .slot_inputs import library_window, plan_windows
 
@@ -134,7 +134,7 @@ def prepare(R, groups, lines):
         if not lib and key!=raw:
             lib = [v for v in by_key[raw] if v.id not in used]
         promoted = g.is_single_day_only and len(lines.season.get(key,()))>=R.th.single_day_promote_acts
-        slots = calibrate_slots(cfg,g,ev,lib,promoted=promoted,hits=R.hits)
+        slots = calibrate_slots(cfg,g,ev,lib,promoted=promoted,hits=R.hits,flights=lines.season.get(key,()))
         pairs,_,left = pair_slots(cfg,[v for v in lib if not v.has_end_date],slots)
         ending,_,left = pair_slots(cfg,[v for v in lib if v.has_end_date],left)
         assignment = {id(s):v for v,s in pairs+ending}
@@ -146,12 +146,21 @@ def prepare(R, groups, lines):
             common = dict(plan_refs=s.src_refs,group_key=raw,slot_index=f"{i}/{len(slots)}")
             if v:
                 used.add(v.id)
+                arr = s.arr
+                bank = ev.banks[s.bank_index] if s.bank_index is not None else None
+                if (bank and s.dep==v.dep and (arr!=v.arr or s.plan_arr!=v.arr)
+                        and projected_members(bank,lines.season.get(key,()),R.th,at_clock=True)):
+                    # This bank does not propose a new library arrival. Keep a genuinely
+                    # different listed arrival as an independent plan proposal at that departure.
+                    arr = s.plan_arr if s.plan_dep==v.dep else v.arr
+                    bank = None  # Its projection cannot cancel the independent plan in vroute_decision.
                 d = R.vroute_decision(v,cat_change=C.UPDATE,cat_same=C.KEEP,key=key,rtype=dtype,dep=s.dep,
-                                      arr=s.arr,days=s.days,rec=rec,ev=ev,
-                                      bank=ev.banks[s.bank_index] if s.bank_index is not None else None,**common)
+                                      arr=arr,days=s.days,rec=rec,ev=ev,bank=bank,**common)
             else:
                 d = R.create(C.WATCH_PLAN,key,dtype,s.dep,s.arr,s.days,rec,ev,**common)
             for r in s.reasons:
+                if v and r.code==RC.TIME_CALIBRATED and (d.target.dep,d.target.arr)==(s.plan_dep,s.plan_arr):
+                    continue
                 if r.code!=RC.WEEKDAY_ADDED:  # only report an addition that survives exclusive assignment
                     d.add_reason(r.code,**r.params)
             if promoted:
@@ -181,11 +190,14 @@ def prepare(R, groups, lines):
         available = lines.season.get(key,())
         assignments, counts = _banks(available,R.th)
         actual_days = defaultdict(set)
-        members = {}
+        members, projected = {}, set()
         for f,b in zip(available,assignments):
             if b:
                 actual_days[b].add(((f.clock_dep-b[0]*60+DAY//2)//DAY+3)%7)
-                members[bank_pair(f,R.th)] = b
+                pair = bank_pair(f,R.th)
+                members[pair] = b
+                if f.projected_arr is not None:
+                    projected.add(pair)
         banks = {b:Bank(ut.fmt_hm(b[0]),ut.fmt_hm(b[1]),acts=n,act_days=frozenset(actual_days[b]))
                  for b,n in counts.items()}
         for v in vs:
@@ -203,6 +215,9 @@ def prepare(R, groups, lines):
                 # library tolerance, even when several members match the library exactly.
                 matched_pair = min((p for p in members if distance(p)[0]<=dt and distance(p)[1]<=at),
                                    key=lambda p:(sum(distance(p)),p),default=None)
+                if matched_pair is None:
+                    matched_pair = min((p for p in projected if distance(p)[0]<=dt),
+                                       key=lambda p:(distance(p),p),default=None)
                 b = members[matched_pair] if matched_pair else min(banks,key=lambda p:(sum(distance(p)),p))
                 bank = banks[b]
             dep,arr,days = v.dep,v.arr,v.days

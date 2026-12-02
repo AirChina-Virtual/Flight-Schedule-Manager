@@ -176,9 +176,40 @@ def _plan_slots_with_fd5(cfg: "Config", legs, ev: Evidence | None) -> tuple[list
 # =====================================================================================================================
 # 5.5 / 5.6 calibration
 # =====================================================================================================================
+def _projected_library_reference(slot, bank, routes, flights, th):
+    """Disambiguate a listed ID and a flown ID without treating inferred arrivals as a timetable."""
+    if len(routes)<2 or not flights:
+        return None
+    listed = next((v for v in routes if not v.has_end_date and
+                   (v.dep,v.arr,v.days)==(slot.plan_dep,slot.plan_arr,slot.plan_days)),None)
+    if listed is None:
+        return None
+    # A bank can take its representative from future schedule-only observations.
+    # Look at the flights that actually operated in it before attaching the plan to an ID.
+    from .slot_evidence import projected_members
+    members = projected_members(bank,flights,th)
+    if not members:
+        return None
+    def supports(f,v):
+        day = (f.clock_dep-v.dep_min*60+43200)//86400
+        return (day+3)%7 in v.days and abs(day*86400+v.dep_min*60-f.clock_dep)<=th.vamsys_bank_match[0]*60
+    owners = [v for v in routes if not v.has_end_date and v.dep_min is not None and v.arr and
+              sum(supports(f,v) for f in members)>=th.time_override_min_acts]
+    if len(owners)!=1 or owners[0] is listed:
+        return None
+    flown = owners[0]
+    # If the full pairs already support this ID, keep the ordinary calibration.
+    if sum(supports(f,flown) and _d(ut.ts_utc_hm(f.clock_arr),flown.arr)<=th.vamsys_bank_match[1]
+           for f in members)>=th.time_override_min_acts:
+        return None
+    # A nearby plan can be calibrated to this flown departure. A distant bank
+    # already explained by another ID cannot take the plan from its own listed ID.
+    return flown if _d(slot.plan_dep,flown.dep)<=th.plan_calibrate[0] else listed
+
+
 def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
                     vamsys_routes: Sequence[VRoute] = (), *, promoted: bool = False,
-                    hits: Counter | None = None) -> list[CalibratedSlot]:
+                    hits: Counter | None = None, flights=()) -> list[CalibratedSlot]:
     """Propose plan times and weekdays from flown banks. R3 validates changes and extra slots after assignment."""
     th = cfg.thresholds
     hits = hits if hits is not None else Counter()
@@ -269,20 +300,24 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
             cs.add(RC.MICRO_SPLIT_MERGED, n=len(g["subslots"]))
             if g["close_merge"]:
                 hits["micro_split_merge"] += 1
+        reference = _projected_library_reference(cs,cl,vamsys_routes,flights,th) if cl and len(merged)==1 else None
+        if reference and (reference.dep,reference.arr)==(cs.plan_dep,cs.plan_arr):
+            cl = cs.bank_index = None
         if cl is not None:
             if cl.superseded:
                 cs.add(RC.BANK_SUPERSEDED, old=[f"{x['mode_dep']}-{x['mode_arr']}({ut.ts_utc_date(x['last_ts'])})"
                                                 for x in cl.superseded])
                 hits["bank_supersede_days"] += 1
-            dd, da = _d(cs.plan_dep, cl.mode_dep), _d(cs.plan_arr, cl.mode_arr)
+            dep,arr = (reference.dep,reference.arr) if reference else (cl.mode_dep,cl.mode_arr)
+            dd, da = _d(cs.plan_dep, dep), _d(cs.plan_arr, arr)
             dst = cl.recent_obs >= th.time_override_min_acts and dd in th.dst_shift_min
             trust = cl.acts >= th.time_override_min_acts or dst
             shared = any(m is not g and m["bank"]==g["bank"] for m in merged)
             if trust and not shared and (dd > th.time_tolerance_min or da > th.time_tolerance_min):
-                k = _day_shift(cs.dep, cl.mode_dep)
+                k = _day_shift(cs.dep, dep)
                 if k:
                     cs.days = ut.shift_days(cs.days, k)
-                cs.dep, cs.arr = cl.mode_dep, cl.mode_arr
+                cs.dep, cs.arr = dep,arr
                 if cl.acts < th.time_override_min_acts:
                     cs.add(RC.DST_SHIFT, diff=dd)
                     hits["dst_shift_min"] += 1
