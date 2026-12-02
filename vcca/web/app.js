@@ -669,7 +669,7 @@ function pageData(P,arg,tok){
 
 /* ---------- settings ---------- */
 /* Settings form: [section, key, label, type, hint, unit]. Types: text date int num codes ints pair pairs efftime ci ws
-   ops (target operators with a cargo checkbox each; also writes operators.cargo). Rows whose key the server does not
+   ops (target operators with a cargo checkbox each; also writes operators.cargo), alias (rows of code → VAMSYS code). Rows whose key the server does not
    report are left out. */
 var CFG_FORM=[
  {id:"season",t:"本航季",note:"写入 season.toml",f:[
@@ -685,6 +685,8 @@ var CFG_FORM=[
   ["vamsys","collection","Collection","int",""],
   ["operators","target","目标航司","ops","勾选「货运」的航司：航线类型为 cargo、使用货机机队、FR24 记录按货运归属，其飞机每次抓取都会查询"],
   ["operators","number_prefix","航班号前缀","text","呼号 CCA1234 → 航班号 CA1234"]]},
+ {id:"airports",t:"机场",f:[
+  ["airports","alias","机场别名","alias","计划或 FR24 里的机场代码 → VAMSYS 库里的代码；手写的优先于下方的内置和自动别名"]]},
  {id:"fetch",t:"FR24 抓取",f:[
   ["fetch","rate_per_sec","每秒请求数","num",""],
   ["fetch","ttl_uncertain_h","不确定航班重抓间隔","int","结论未定的目标（P1）","小时"],
@@ -732,6 +734,7 @@ function cfgShow(v,ty){
  if(ty==="pair")return v[0]+"/"+v[1];
  if(ty==="pairs")return v.map(function(p){return p[0]+"/"+p[1];}).join(", ");
  if(ty==="efftime")return v===EFFTIME_AUTO?"次日北京时间 0 点":v+" UTC";
+ if(ty==="alias"){var a=Object.keys(v||{});return a.length?a.map(function(x){return x+"→"+v[x];}).join(", "):"（空）";}
  if(Array.isArray(v))return v.join(", ")||"（空）";
  if(typeof v==="object"){var k=Object.keys(v);return k.length?k.map(function(x){return x+" "+v[x];}).join(" · "):"（空）";}
  return String(v);}
@@ -767,8 +770,8 @@ function pageCfgForm(P,d){
   '<button type="button" data-sec="effall">全部生效值</button><div class="order muted small"><b>取值顺序</b><br>默认 → 全局 → 本航季<br>后者覆盖前者；改动写回该项当前所在的文件。</div></nav><div class="cfgmain">';
  groups.forEach(function(g){var body=g.fields.map(rowHtml).join(""),nChg=g.fields.filter(function(f){return f.src!=="default";}).length;
   if(g.fold)h+='<details class="card grp" id="sec-'+g.id+'"'+(S.cfgOpen&&S.cfgOpen[g.id]?" open":"")+'><summary><b>'+g.t+'</b> <span class="muted small">'+g.fields.length+" 项"+(nChg?" · "+nChg+" 项非默认值":"")+" · "+g.note+"</span></summary>"+body+"</details>";
-  else h+='<section class="card grp" id="sec-'+g.id+'" aria-label="'+g.t+'"><h2>'+g.t+(g.note?' <span class="muted small">'+g.note+"</span>":"")+"</h2>"+body+(g.id==="fetch"&&d.fr24?'<div id="sec-account"></div>':"")+"</section>";});
- h+='<details class="card grp" id="sec-effall"'+(S.cfgOpen&&S.cfgOpen.effall?" open":"")+'><summary><b>全部生效值</b> <span class="muted small">只读，包括表单里没有的项</span></summary>'+effTable(e)+'</details><p class="muted small">计划文件、机场别名/名称、机场等级和机队规则请在上方的 TOML 文件标签里修改。</p><div id="fres" aria-live="polite"></div></div></div>'+
+  else h+='<section class="card grp" id="sec-'+g.id+'" aria-label="'+g.t+'"><h2>'+g.t+(g.note?' <span class="muted small">'+g.note+"</span>":"")+"</h2>"+body+(g.id==="fetch"&&d.fr24?'<div id="sec-account"></div>':"")+(g.id==="airports"?'<div id="aliasro" class="aliasro" aria-live="polite"></div>':"")+"</section>";});
+ h+='<details class="card grp" id="sec-effall"'+(S.cfgOpen&&S.cfgOpen.effall?" open":"")+'><summary><b>全部生效值</b> <span class="muted small">只读，包括表单里没有的项</span></summary>'+effTable(e)+'</details><p class="muted small">计划文件、机场名称、机场等级和机队规则请在上方的 TOML 文件标签里修改。</p><div id="fres" aria-live="polite"></div></div></div>'+
   '<div class="savebar card"><span id="fcount"></span><span class="sp"></span><button type="button" class="btn ghost" id="fundo" disabled>撤销修改</button><button type="button" class="btn pri" id="fsave" disabled>保存</button></div>';
  P.innerHTML=h;ready=true;cfgTabs(P);
  var account=d.fr24;
@@ -798,8 +801,14 @@ function pageCfgForm(P,d){
   case "efftime":var auto=v===EFFTIME_AUTO;return '<span class="pair"><select class="in" '+id+'><option value="auto"'+(auto?" selected":"")+'>次日北京时间 0 点（自动）</option><option value="fixed"'+(auto?"":" selected")+'>固定时间（UTC）</option></select>'+
    '<input class="in" type="text" '+id+' placeholder="YYYY-MM-DD HH:MM:SS" value="'+(auto?"":esc(v))+'"'+(auto?" hidden":"")+"></span>";
   case "ci":return '<span class="pair">'+ciOps().map(function(op){return '<label class="ci"><b class="mono">'+esc(op)+'</b><input class="in short" type="number" step="1" min="0" '+id+' data-op="'+esc(op)+'" value="'+(v&&v[op]!=null?esc(v[op]):"")+'"></label>';}).join("")+"</span>";
-  case "ws":return '<span class="mono small">'+esc(v||"未设置")+'</span><div class="small"><a href="#/data">在数据页选择</a></div>';}
+  case "ws":return '<span class="mono small">'+esc(v||"未设置")+'</span><div class="small"><a href="#/data">在数据页选择</a></div>';
+  case "alias":var al=Object.keys(v||{});return '<div class="alias">'+al.map(function(k){return aliasRow(f.i,k,v[k]);}).join("")+
+   '<button type="button" class="btn sm ghost" data-addal>+ 添加别名</button></div>';}
   return "";}
+ function aliasRow(i,a,b){var at=' data-in="'+i+'" type="text" maxlength="4" spellcheck="false" autocomplete="off"';
+  return '<div class="arow"><input class="in mono code"'+at+' data-a="from" aria-label="原代码" placeholder="原代码" value="'+esc(a)+'"><span class="muted" aria-hidden="true">→</span>'+
+   '<input class="in mono code"'+at+' data-a="to" aria-label="VAMSYS 代码" placeholder="VAMSYS" value="'+esc(b)+'">'+
+   '<button type="button" class="btn sm icon ghost" data-rmal aria-label="删除这一行">'+icon("x","sm")+'</button><span class="aerr" role="alert"></span></div>';}
  function sources(f){var s=f.src,c=f.cargo&&f.cargo.src,rank={default:0,site:1,season:2};return c&&rank[c]>rank[s]?c:s;}
  function srcHtml(f,edited){
   var s=sources(f),ovr=s==="season"&&f.sect!=="season",can=s!=="default"&&!f.reset&&f.ty!=="ws"&&(f.sect==="season"||!isEmptyVal(f.fb));
@@ -831,6 +840,12 @@ function pageCfgForm(P,d){
   case "pair":var a=els[0].value.trim(),b=els[1].value.trim();if(!isInt(a)||!isInt(b))return bad("起飞和落地都应为整数");return {v:[parseInt(a,10),parseInt(b,10)]};
   case "efftime":if(els[0].value==="auto")return {v:EFFTIME_AUTO};var t=els[1].value.trim();
    if(!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(t))return bad("格式 YYYY-MM-DD HH:MM:SS（UTC）");return {v:t.length===16?t+":00":t};
+  case "alias":o={};var nbad=0,seen={};$$(".arow",row).forEach(function(ar){
+    var a=$('[data-a="from"]',ar).value.trim().toUpperCase(),b=$('[data-a="to"]',ar).value.trim().toUpperCase(),m="";
+    if(!a&&!b)m="";else if(!/^[A-Z]{4}$/.test(a)||!/^[A-Z]{4}$/.test(b))m="两个代码都应为 4 位字母";
+    else if(a===b)m="原代码和目标相同";else if(seen[a])m=a+" 重复";else{seen[a]=1;o[a]=b;}
+    $(".aerr",ar).textContent=m;ar.classList.toggle("bad",!!m);if(m)nbad++;});
+   return nbad?bad(nbad+" 行有误，改正后才能保存"):{v:o};
   case "ci":o={};for(i=0;i<els.length;i++){var op=els[i].getAttribute("data-op"),x=els[i].value.trim();if(!isInt(x)||+x<0)return bad(op+" 应为非负整数");o[op]=parseInt(x,10);}return {v:o};
   }
   return {v:f.cur};}
@@ -852,13 +867,30 @@ function pageCfgForm(P,d){
   $("#fundo").disabled=!S.dirty;$("#fsave").disabled=!r.n||r.errs>0||d.busy;$(".savebar",P).classList.toggle("dirty",S.dirty);
   groups.forEach(function(g){var b=$('[data-badge="'+g.id+'"]',P);if(!b)return;
    b.innerHTML=r.bad[g.id]?pill("bad",r.bad[g.id]):g.changed?pill("warn",g.changed):g.fold?'<span class="muted">'+g.fields.length+"</span>":"";});
-  $$("details.grp",P).forEach(function(x){if(x.querySelector(".fr.edited"))x.open=true;});}
+  $$("details.grp",P).forEach(function(x){if(x.querySelector(".fr.edited"))x.open=true;});aliasRo();}
+ /* built-in and automatic aliases (read-only, from /api/status); manual ones are in the editor above */
+ var aliasSt=null;
+ if($("#aliasro",P)){$("#aliasro",P).innerHTML='<div class="muted small">正在读取内置和自动别名…</div>';
+  getStatus().then(function(st){if(!$("#aliasro",P))return;var c=st.config||{};
+   aliasSt={rows:(c.airport_aliases||[]).filter(function(r){return r.source!=="manual";}),partial:!!c.airport_alias_partial,known:!!c.airport_aliases};aliasRo();})
+  .catch(function(e){if($("#aliasro",P))$("#aliasro",P).innerHTML=note("warn","读不到内置和自动别名："+esc(e.message));});}
+ function aliasRo(){var box=$("#aliasro",P);if(!box||!aliasSt)return;var man={};
+  $$('[data-a="from"]',P).forEach(function(x){var v=x.value.trim().toUpperCase();if(v)man[v]=1;});
+  var SRCA={builtin:["","内置"],auto:["run","自动"]},h='<h3 class="aro-h">内置和自动别名<span class="eb">Built-in and automatic</span></h3>';
+  if(!aliasSt.known)h+='<div class="muted small">配置有错误，暂时读不到。</div>';
+  else if(!aliasSt.rows.length)h+='<div class="muted small">没有生效中的内置或自动别名（与手写别名同一原代码的不再列出）。</div>';
+  else h+='<div class="scroll"><table class="tbl"><thead><tr><th>原代码</th><th>VAMSYS 代码</th><th>IATA</th><th>来源</th></tr></thead><tbody>'+
+   aliasSt.rows.map(function(r){var o=man[r.from],x=SRCA[r.source]||["",esc(r.source)];
+    return '<tr'+(o?' class="ovr"':"")+'><td class="mono">'+esc(r.from)+'</td><td class="mono">'+esc(r.to)+'</td><td class="mono">'+esc(r.iata||"—")+"</td><td>"+pill(x[0],x[1])+(o?" "+pill("warn","已被手写覆盖"):"")+"</td></tr>";}).join("")+"</tbody></table></div>";
+  if(aliasSt.partial)h+='<div class="muted small">还没有 VAMSYS 库或 FR24 缓存，自动别名暂时看不到。</div>';
+  if(box._h!==h){box._h=h;box.innerHTML=h;}}
  function rerow(f){var row=$('[data-row="'+f.i+'"]',P);row.outerHTML=rowHtml(f);}
  function refreshCi(){var ci=field("export","default_cost_index");if(!ci)return;var keep=readField(ci),row=$('[data-row="'+ci.i+'"] .fctl',P);row.innerHTML=inputHtml(ci,keep.err?ci.cur:keep.v);}
  var W=$("#cfgpage");W.oninput=onEdit;W.onchange=onEdit;
  function onEdit(ev){var t=ev.target,i=t.getAttribute&&t.getAttribute("data-in");
   if(t.hasAttribute&&t.hasAttribute("data-addop")){if(ev.type==="change"&&t.value.trim())addOp(t);else update();return;}
   if(i==null)return;
+  if(t.hasAttribute("data-a")&&t.value!==t.value.toUpperCase()){var cp=t.selectionStart;t.value=t.value.toUpperCase();t.setSelectionRange(cp,cp);}
   if(i==="ops"){t.closest(".opchip").classList.toggle("cargo",t.checked);i=t.closest("[data-row]").getAttribute("data-row");}
   var f=F[+i];
   if(f.ty==="efftime"&&t.tagName==="SELECT"){var x=$$('[data-in="'+f.i+'"]',P)[1];x.hidden=t.value==="auto";if(!x.hidden&&!x.value)x.focus();}
@@ -867,9 +899,16 @@ function pageCfgForm(P,d){
   if(!/^[A-Z]{3}$/.test(code)){update();return;}
   if(!$('.opchip[data-code="'+code+'"]',row))inp.insertAdjacentHTML("beforebegin",opChip(code,false));
   inp.value="";F[+row.getAttribute("data-row")].reset=false;refreshCi();update();}
- W.onkeydown=function(ev){if(ev.key==="Enter"&&ev.target.hasAttribute("data-addop")){ev.preventDefault();addOp(ev.target);}};
+ W.onkeydown=function(ev){if(ev.key!=="Enter")return;var t=ev.target;
+  if(t.hasAttribute("data-addop")){ev.preventDefault();addOp(t);}
+  else if(t.getAttribute("data-a")==="to"&&!t.closest(".arow").nextElementSibling.classList.contains("arow")){ev.preventDefault();t.closest(".alias").querySelector("[data-addal]").click();}};
  W.onclick=function(ev){var rm=ev.target.closest("[data-rmop]");
   if(rm){var row=rm.closest("[data-row]");rm.closest(".opchip").remove();F[+row.getAttribute("data-row")].reset=false;refreshCi();update();return;}
+  var al=ev.target.closest("[data-addal],[data-rmal]");
+  if(al){var arow=al.closest("[data-row]"),af=F[+arow.getAttribute("data-row")];af.reset=false;
+   if(al.hasAttribute("data-addal")){al.insertAdjacentHTML("beforebegin",aliasRow(af.i,"",""));al.previousElementSibling.querySelector("input").focus();}
+   else{var ar=al.closest(".arow"),nx=ar.nextElementSibling;(nx.querySelector("input")||nx).focus();ar.parentNode.removeChild(ar);}
+   update();return;}
   var b=ev.target.closest("[data-reset]");if(!b)return;var f=F[+b.getAttribute("data-reset")];f.reset=true;rerow(f);if(f.ty==="ops")refreshCi();update();};
  $("#fundo").onclick=function(){S.dirty=false;route(true);};
  $("#fsave").onclick=function(){var r=collect();if(!r.changes.length||r.errs)return;var btn=this;btn.disabled=true;$("#fres").innerHTML="";

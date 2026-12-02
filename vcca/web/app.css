@@ -307,6 +307,18 @@ details.grp>summary b{font-size:16px}
 .opchip.cargo{border-color:var(--gold);background:var(--gold-bg)}
 .opchip.cargo label{color:var(--gold-ink)}
 .opchip .btn.sm.icon{width:24px;height:24px}
+.alias{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.arow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arow .in.code{width:84px;text-transform:uppercase}
+.arow .btn.sm.icon{width:28px;height:28px}
+.aerr{color:var(--bad);font-size:12px}
+.fr.bad .arow:not(.bad) .in{border-color:var(--line)}
+.aliasro{padding-top:12px;border-top:1px solid var(--line)}
+.aro-h{font-size:14px;margin:0 0 8px}
+.aliasro .tbl{max-width:560px}
+.aliasro tr.ovr td{color:var(--muted)}
+.aliasro tr.ovr td.mono{text-decoration:line-through}
+.aliasro .muted.small{margin-top:8px}
 .addop{width:140px;text-transform:uppercase}
 .addop::placeholder{text-transform:none}
 tr.chg{background:var(--gold-bg)}
