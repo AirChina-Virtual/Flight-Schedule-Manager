@@ -524,11 +524,11 @@ class FR24Client:
         at = int(time.time())
         first = (page == 1 and paging.get("current", 1) in (1, "1") and isinstance(res.get("data"), list)
                  and len(rows) == len(items) and not any(wrong_target(r, kind, q) for r in rows))
-        order = [r.get("sched_dep") or r.get("real_dep") for r in rows]
-        dated = [t for t in order if t]
-        continuous = all(newer >= older for newer, older in zip(dated, dated[1:]))
+        # flight/list returns the latest contiguous slice on page 1. Preserve that slice:
+        # a delayed departure next to an unscheduled one need not be sorted on either local clock.
+        # departure_bound requires a date on every item and ignores not-yet-due departures.
         return FetchResult(query=q, kind=kind, http_status=sc, rows=rows, more=bool(flag), fetched_at=at,
-                           oldest_dep_ts=departure_bound(rows, at) if first and continuous else None,
+                           oldest_dep_ts=departure_bound(rows, at) if first else None,
                            has_more=bool(flag) if type(flag) in (bool, int) and flag in (0, 1) else None,
                            history_page_ok=first)
 

@@ -12,6 +12,20 @@ from vcca import fr24_client as client, fr24_fetch as fetch, fr24_store as store
 
 
 class HistoryCapture(unittest.TestCase):
+    def test_dated_first_cargo_page_survives_missing_schedules_and_hours_of_delay(self):
+        day = 1733011200
+        def cargo(sched, real):
+            return {"aircraft":{"registration":"B-1"}, "identification":{"number":{"default":"CA1007"}},
+                    "time":{"scheduled":{"departure":day+sched*3600 if sched is not None else None},
+                            "real":{"departure":day+real*3600}}}
+        # Actual departures 22:00, 18:00, 07:00; a mixed-clock sort would see 16:00, 18:00, 04:00.
+        items = [cargo(16,22),cargo(None,18),cargo(4,7)]
+        for kind,q in (("reg","B-1"),("flight","CA1007")):
+            for page in (1,2):
+                response = {"result":{"response":{"data":items,"page":{"current":page,"more":True}}}}
+                r = _client([_Resp(200,response)],[]).flight_list(q,kind,page=page)
+                self.assertEqual(r.oldest_dep_ts,day+7*3600 if page==1 else None)
+
     def test_page_bounds_and_real_pagination_flag(self):
         def response(times, page):
             return {"result": {"response": {"data": [{"time": {"scheduled": {"departure": d}}} for d in times],
