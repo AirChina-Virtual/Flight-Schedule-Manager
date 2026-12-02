@@ -72,25 +72,28 @@ def retime_supported(row, t, days, cfg, cutoff):
         f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY for f in hits)
 
 
+def published_near(f, dst, th):
+    """Compare published times, not the wider tolerance used to assign a flight to a slot."""
+    return (f.sched_dep is not None and f.sched_arr is not None
+            and abs(ut.circ_diff(f.sched_dep//60%1440,ut.parse_hhmm(dst.dep)))<=th.time_tolerance_min
+            and abs(ut.circ_diff(f.sched_arr//60%1440,ut.parse_hhmm(dst.arr)))<=th.time_tolerance_min)
+
+
 def published_change(row, t, required, cfg, cutoff):
     """Two nearby timetables can both be F. Require an observed old timetable followed by the new one."""
     cur, th = row.d.current, cfg.thresholds
     if cutoff is None:
         return 0
-    def near(f,dst):
-        return (f.sched_dep is not None and f.sched_arr is not None
-                and abs(ut.circ_diff(f.sched_dep//60%1440,ut.parse_hhmm(dst.dep)))<=th.time_tolerance_min
-                and abs(ut.circ_diff(f.sched_arr//60%1440,ut.parse_hhmm(dst.arr)))<=th.time_tolerance_min)
     offset = cfg.plan_tz_offset_min*60
     shift = (ut.parse_hhmm(cur.dep)*60+offset)//DAY
     original = [(service,f) for service,f in row.claims if (service-shift+3)%7 in cur.days]
     suffix, weekdays = [], set()
     for service,f in sorted(original,key=lambda p:p[1].clock_dep,reverse=True):
-        if not near(f,t) or near(f,cur):
+        if not published_near(f,t,th) or published_near(f,cur,th):
             break
         suffix.append(f)
         weekdays.add(((f.sched_dep-ut.parse_hhmm(t.dep)*60+DAY//2)//DAY+3)%7)
-    if (len(suffix)>=th.time_override_min_acts and required<=weekdays and any(near(f,cur) for _,f in original)
+    if (len(suffix)>=th.time_override_min_acts and required<=weekdays and any(published_near(f,cur,th) for _,f in original)
             and any(f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY
                     for f in suffix)):
         return len(suffix)
@@ -257,12 +260,24 @@ def initial(row, cfg, cutoff, effective):
     good = supported(row,t,cfg,cutoff)
     if not published and new_clock and status=="flown":
         published = published_change(row,t,required,cfg,cutoff)
-    if new_clock and (not all(day[w]["s"] in ("M","F") for w in keep)
+    # A shorter observed block at an unchanged scheduled departure is useful for
+    # matching, but cannot by itself establish that the airline changed its arrival.
+    unconfirmed = set()
+    if t.dep==cur.dep and cur.arr and t.arr!=cur.arr:
+        for wd in required & good.keys():
+            hits = good[wd].values()
+            if any(f.projected_arr is not None for _,f in hits) and not any(
+                    published_near(f,t,cfg.thresholds) and not published_near(f,cur,cfg.thresholds)
+                    for _,f in hits):
+                unconfirmed.add(wd)
+    if new_clock and (unconfirmed or not all(day[w]["s"] in ("M","F") for w in keep)
                       or not required <= good.keys()
                       or not (published or retime_supported(row,t,required,cfg,cutoff))):
         if status=="moved":
             held(row)
-            d.add_reason(RC.SLOT_MOVED,review=True,bank=e["bank"],action="目标起降或星期无法确认，保持原值")
+            why = (scope(unconfirmed)+"起飞未改，新到达缺少排班佐证，保持原值" if unconfirmed
+                   else "目标起降或星期无法确认，保持原值")
+            d.add_reason(RC.SLOT_MOVED,review=True,bank=e["bank"],action=why)
             return
         suppress(row,{"dep","arr"})
         t = replace(t,dep=cur.dep,arr=cur.arr)

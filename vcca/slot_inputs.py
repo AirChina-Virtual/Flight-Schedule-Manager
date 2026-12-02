@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from . import util_time as ut
+from .fr24_clock import projected_arrival, published_arrival
 from .models import DecisionCategory as C
 from .slot_evidence import Coverage, Movement, Slot, Undated, Window, evaluate_route
 from .slot_history import DAY, History, qualified_numbers
@@ -104,7 +105,7 @@ def collect_facts(cfg, rows, i2i, history):
         number = upper(rec.number if rec else num)
         sd, sa = _int(r.get("sched_dep")), _int(r.get("sched_arr"))
         sd = sd if sd and sd > 0 else None
-        sa = sa if sd and sa and sa >= sd else None
+        sa = published_arrival(sd,sa)
         flight = Movement(fid,dep,arr,reg,history.positive_at(r),reg_pool.setdefault(number,number),sd,sa)
         token = (reg, dep, orig, dest) if reg else (fid,)
         token = ids.setdefault(fid, token)
@@ -157,6 +158,9 @@ def collect_facts(cfg, rows, i2i, history):
         if f.reg:
             facts.visits[key[0]][(f.dep+cfg.plan_tz_offset_min*60)//DAY].add(f.reg)
         if season[0]-DAY <= f.dep:
+            if f.sched_dep is not None and f.sched_arr is None and f.arr is not None:
+                # Duplicates may supply the actual landing. Use the final physical flight's block time.
+                f = replace(f,projected_arr=projected_arrival(f.sched_dep,f.dep,f.arr,cfg.thresholds.real_time_round_min))
             facts.flights[key].append(f)
         if f.dep < season[0]:
             facts.pre_last[key] = max(f.dep, facts.pre_last.get(key, 0))
@@ -173,6 +177,8 @@ def collect_facts(cfg, rows, i2i, history):
 
 def _schedule(a,b):
     """Select one observed timetable; never splice different schedules across duplicate records."""
+    if a.sched_dep == b.sched_dep and (a.sched_arr is None)!=(b.sched_arr is None):
+        return a if a.sched_arr is not None else b
     return max((a,b),key=lambda f:(f.sched_dep is not None, f.seen or 0, f.sched_arr is not None))
 
 

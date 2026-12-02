@@ -15,7 +15,8 @@ State order (5.3, first hit wins) for key (op, cs, orig, dest):
   NEVER_FLOWN       number/callsign fetched but 0 actuals within never_flown_lookback_days
   NO_DATA           nothing fetched for this number/callsign
 
-Banks (5.4): times = sched (or real rounded to real_time_round_min when no sched in the set); pair weight
+Banks (5.4): anchor each flight at scheduled takeoff, using a validated or block-time-derived arrival;
+use actual pairs when that flight has no scheduled departure. Pair weight
 bank_weight_actual x actual, bank_weight_recent x recent; merge when cfg.thresholds.bank_merge_ok(dd, da);
 supersede rule bank_supersede_days. Banks sorted by (acts, recent_obs, obs) desc.
 
@@ -31,8 +32,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable, Sequence
 
+from .fr24_clock import bank_times, projected_arrival, published_arrival
 from .models import Bank, Evidence, EvidenceState, Obs, PlanLeg, RouteKey, StoppedKind
-from .util_time import (fd3_to_days, hm_circ_diff, parse_hhmm, round_ts, ts_utc_hm, ts_utc_weekday, week_index)
+from .util_time import (fd3_to_days, hm_circ_diff, parse_hhmm, ts_utc_hm, ts_utc_weekday, week_index)
 
 if TYPE_CHECKING:
     from .config import Config, Thresholds
@@ -56,18 +58,19 @@ class Fd5Check:
 
 
 def time_pairs(obs: Sequence[Obs], *, round_min: int = 5) -> list[tuple[str, str, int, bool, bool, int]]:
-    """(dep_hm, arr_hm, utc_weekday, is_actual, is_recent, dep_ts) per obs; scheduled times when any obs has
-    both sched_dep/sched_arr, else real times rounded (legacy _extract_fr24_pair_rows)."""
-    rows = [o for o in obs if o.sched_dep and o.sched_arr]
-    real = False
-    if not rows:
-        rows = [o for o in obs if o.real_dep and o.real_arr]
-        real = True
+    """(Departure, arrival, weekday, actual, recent, departure timestamp), using each flight's own clocks."""
     out = []
-    for o in rows:
-        d = round_ts(o.real_dep, round_min) if real else int(o.sched_dep)
-        a = round_ts(o.real_arr, round_min) if real else int(o.sched_arr)
-        out.append((ts_utc_hm(d), ts_utc_hm(a), ts_utc_weekday(d), bool(o.is_actual), bool(o.is_recent), int(d)))
+    for o in obs:
+        sd = o.sched_dep if o.sched_dep and o.sched_dep > 0 else None
+        if sd is not None:
+            a = published_arrival(sd,o.sched_arr)
+            if a is None and o.is_actual:
+                a = projected_arrival(sd,o.real_dep,o.real_arr,round_min)
+        else:
+            a = o.real_arr if o.real_dep and o.real_arr and o.real_arr >= o.real_dep else None
+        if a is not None:
+            d,a = bank_times(sd,o.real_dep,a,round_min)
+            out.append((ts_utc_hm(d), ts_utc_hm(a), ts_utc_weekday(d), bool(o.is_actual), bool(o.is_recent), d))
     return out
 
 

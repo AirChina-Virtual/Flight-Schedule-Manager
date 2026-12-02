@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
 from . import util_time as ut
+from .fr24_clock import bank_times
 from .slot_history import DAY
 from .slot_matching import RADIUS, match, within
 
@@ -68,8 +69,9 @@ class Movement:
     seen: int | None
     number: str = ""
     sched_dep: int | None = None
-    sched_arr: int | None = None
+    sched_arr: int | None = None  # validated published arrival, on the correct UTC date
     admitted: tuple[int,int] | None = None  # original UTC occurrence proven by departure alone
+    projected_arr: int | None = None  # scheduled takeoff + observed duration, not a published timetable
 
     @property
     def clock_dep(self):
@@ -77,7 +79,7 @@ class Movement:
 
     @property
     def clock_arr(self):
-        return self.sched_arr if self.sched_dep is not None else self.arr
+        return (self.sched_arr or self.projected_arr) if self.sched_dep is not None else self.arr
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,9 +225,7 @@ def _diff(a, b):
 def bank_pair(f, th):
     if f.clock_arr is None:
         return None
-    if f.sched_dep is not None:
-        return f.sched_dep//60%1440, f.sched_arr//60%1440
-    return tuple(ut.round_ts(t,th.real_time_round_min)//60%1440 for t in (f.dep,f.arr))
+    return tuple(t//60%1440 for t in bank_times(f.sched_dep,f.dep,f.clock_arr,th.real_time_round_min))
 
 
 def _banks(flights, th):
@@ -248,11 +248,12 @@ def _label(pair):
     return "-".join(ut.fmt_hm(m) for m in pair) if pair else None
 
 
-def scheduled_move(records, th):
-    """One published departure band, one repeatable arrival. Isolated arrival offsets are not a second service."""
-    if any(r.flight.sched_dep is None or r.flight.sched_arr is None for r in records):
+def scheduled_move(records, th, *, published_only=False):
+    """One scheduled departure band, one supported arrival. A timetable transition needs published pairs."""
+    if any(r.flight.sched_dep is None or r.flight.clock_arr is None
+           or published_only and r.flight.sched_arr is None for r in records):
         return None
-    pairs = [(r.flight.sched_dep//60%1440,r.flight.sched_arr//60%1440) for r in records]
+    pairs = [bank_pair(r.flight,th) for r in records]
     dep_tol,arr_tol = th.plan_attach
     def hits(b):
         return {i for i,(d,a) in enumerate(pairs) if _diff(d,b[0])<=dep_tol and _diff(a,b[1])<=arr_tol}
@@ -363,7 +364,7 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
                 last_on = max(on,key=lambda r:r.flight.clock_dep)
                 later = [r for r in current if r.flight.clock_dep>last_on.flight.clock_dep]
                 if (last_on.flight.sched_dep is not None and last_on.flight.sched_arr is not None
-                        and len(later)>=th.time_override_min_acts and scheduled_move(later,th) is not None):
+                        and len(later)>=th.time_override_min_acts and scheduled_move(later,th,published_only=True) is not None):
                     evidence = later
             changes = {r.bank for r in evidence if r.code == "M"}
             if any(r.code == "F" for r in evidence):
@@ -373,7 +374,7 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
                 dest = next(iter(changes)) if len(changes)==1 else None
                 # The clustering tolerance can merge two repeatable arrival times. A single
                 # import target must also fit the narrower evidence tolerance.
-                if dest is None or any(r.flight.sched_arr is not None and r.flight.sched_dep is not None and
+                if dest is None or any(r.flight.clock_arr is not None and r.flight.sched_dep is not None and
                         (_diff(r.flight.clock_dep//60%1440,dest[0])>th.plan_attach[0] or
                          _diff(r.flight.clock_arr//60%1440,dest[1])>th.plan_attach[1]) for r in evidence):
                     dest = scheduled_move(evidence,th)

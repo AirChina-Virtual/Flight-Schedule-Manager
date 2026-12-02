@@ -58,7 +58,7 @@ class TimetableRevision(unittest.TestCase):
 
     def test_one_recurring_scheduled_departure_with_a_variable_arrival(self):
         fs = [X.row(NUM,CS,O,D,X.ts(2026,11,day,h,m),block_min=block)
-              for day,h,m,block in ((8,0,30,981),(15,1,15,962),(22,1,50,1031))]
+              for day,h,m,block in ((8,0,30,980),(15,1,15,960),(22,1,50,1030))]
         d, = run([plan("12:30",{6})],[lib(1,"12:30",{6})],fs)
         self.assertEqual((d.slot_evidence["status"],d.category,d.target.dep),("moved",C.UPDATE,"01:15"))
 
@@ -122,7 +122,7 @@ class TimetableRevision(unittest.TestCase):
     def test_unknown_arrival_cannot_choose_between_existing_and_extra_bank(self):
         fs = fly("08:00",{0},end=(2026,11,16))+fly("08:35",{0},end=(2026,11,16),block_min=240,reg="B-2")
         f, = fly("08:20",{0},start=(2026,11,23),end=(2026,11,23))
-        fs.append(dict(f,sched_arr=None))  # its actual arrival is not the missing scheduled arrival
+        fs.append(dict(f,sched_arr=None,real_arr=None))  # no published arrival and no observed duration
         ds = run([plan("08:00",{0})],[lib(1,"08:00",{0})],fs)
         self.assertEqual(next(d for d in ds if d.vroute_id).slot_evidence["daily"]["0"][-1],"U")
         extra, = [d for d in ds if not d.vroute_id]
