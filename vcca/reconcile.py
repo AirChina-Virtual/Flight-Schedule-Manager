@@ -1274,7 +1274,7 @@ def target_states_from(evidence: Mapping[RouteKey, Evidence], decisions: Iterabl
 # =====================================================================================================================
 # data sources
 # =====================================================================================================================
-def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[dict], dict[str, Any], str]:
+def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[Mapping], dict[str, Any], str]:
     """Rows from FR24Store (fr24_cache.db, the only FR24 source); no rows when it is missing/empty. Never creates
     the DB."""
     if cfg.cache_db.is_file():
@@ -1289,11 +1289,12 @@ def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[dict], dict[str, An
                     catalog = None
                     log(f"FR24 机场对照读取失败，仅使用手写和内置别名：{e}")
                 if n:
-                    rows = list(st.iter_rows())
+                    rows = st.build_rows()
                     extras: dict[str, Any] = {"search_index": st.search_index() or {}, "fetched_numbers": set(),
                                               "last_fetch": "", "catalog": catalog}
                     try:
-                        extras["slot_history"] = st.read_slot_history(rows)
+                        extras["slot_history"] = st.read_slot_history(
+                            rows, season=(cfg.season_start_ts, cfg.season_end_ts))
                     except (sqlite3.Error, ValueError, TypeError) as e:
                         log(f"FR24 时段覆盖记录不可用，保留航班记录，不使用该库作负证：{e}")
                     try:
@@ -1353,7 +1354,7 @@ def load_inputs(cfg: "Config", log: LogFn = print) -> BuildInputs:
     cao |= {cfg.callsign_to_number(v.callsign) for v in vam.routes if cfg.is_cargo_op(v.op)}
     index = build_observations(cfg, rows, cao_numbers=cao, iata_to_icao=catalog.iata_to_icao if catalog else None,
                                search_index=extras.get("search_index"),
-                               slot_history=extras.get("slot_history"),
+                               slot_history=extras.pop("slot_history", None),
                                fetched_numbers=extras.get("fetched_numbers") or ())
     del rows                    # the raw rows (the largest object of a build) are not needed past this point
     n_season = sum(1 for o in index.obs if o.window == "season")
@@ -1410,6 +1411,8 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
             log("去向核账错误：" + e)
         raise RuntimeError(f"去向核账不平（{len(errs)} 处），未写出 decisions.json")
     log(f"去向核账通过：{len(inp.vamsys.commercial_routes)} 条商业航线各有一个去向")
+    source = inp.source
+    del inp  # the archive only needs final decisions, not the FR24/plan indexes
     run_dir = Path(run_dir) if run_dir else cfg.new_run_dir(create=True)
     path = dump_decisions(run_dir / DECISIONS_GZ, res.meta, res.decisions)
     log("决策：" + ", ".join(f"{k}={v}" for k, v in res.meta.counts.items()))
@@ -1419,7 +1422,7 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
                      "last_state": t.last_state, "reason": t.reason} for t in res.target_states],
                    ensure_ascii=False, indent=1), encoding="utf-8")
     n_p1 = sum(1 for t in res.target_states if t.priority == Priority.P1)
-    if write_targets and inp.source == "store":
+    if write_targets and source == "store":
         try:
             from .fr24_store import FR24Store
             with FR24Store.open(cfg, init_schema=False) as st:

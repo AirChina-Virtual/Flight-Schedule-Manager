@@ -32,11 +32,13 @@ import json
 import sqlite3
 import time
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from .models import Priority, TargetKind, TargetState
+from .slot_history import number_sighting
 
 if TYPE_CHECKING:
     from .config import Config
@@ -53,6 +55,30 @@ ROW_COLS: dict[str, str] = {
 }
 _DATA_COLS = tuple(ROW_COLS.values())
 _ALL_COLS = ("fr24_id",) + _DATA_COLS + ("first_seen", "last_seen", "source")
+_ROW_KEYS = ("id", *ROW_COLS, "first_seen", "last_seen", "source")
+_ROW_INDEX = {k: i for i, k in enumerate(_ROW_KEYS)}
+
+
+class _BuildRow(Mapping):
+    """A read-only build snapshot. All rows share one column index instead of a dict per flight."""
+    __slots__ = ("values_tuple",)
+
+    def __init__(self, values):
+        self.values_tuple = values
+
+    def __getitem__(self, key):
+        return self.values_tuple[_ROW_INDEX[key]]
+
+    def get(self, key, default=None):
+        i = _ROW_INDEX.get(key)
+        return default if i is None else self.values_tuple[i]
+
+    def __iter__(self):
+        return iter(_ROW_KEYS)
+
+    def __len__(self):
+        return len(_ROW_KEYS)
+
 _UPPER_KEYS = {"number", "callsign", "airline_icao", "registration", "aircraft_code",
                "origin_icao", "origin_iata", "dest_icao", "dest_iata"}
 _TS_KEYS = {"sched_dep", "sched_arr", "real_dep", "real_arr"}
@@ -80,6 +106,12 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
 _BATCH = 2000
+
+_NUMBER_UPSERT = """INSERT INTO slot_number_sightings AS old VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT(callsign,fr24_id,real_dep) DO UPDATE SET
+    number=CASE WHEN old.number=excluded.number THEN old.number ELSE '' END,
+    reg=coalesce(nullif(excluded.reg,''),old.reg), independent=max(old.independent,excluded.independent),
+    identified=max(old.identified,excluded.identified)"""
 
 
 @dataclass(slots=True)
@@ -201,6 +233,12 @@ class FR24Store:
             self.conn.execute("""CREATE TABLE IF NOT EXISTS slot_actual_receipts(fr24_id TEXT PRIMARY KEY, real_dep INTEGER,
                                callsign TEXT, orig TEXT, dest TEXT, source TEXT, fetched_at INTEGER,
                                real_arr INTEGER, reg TEXT, number TEXT)""")
+            if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='slot_number_sightings'").fetchone():
+                self.conn.execute("""CREATE TABLE slot_number_sightings(
+                    callsign TEXT, number TEXT NOT NULL, fr24_id TEXT, real_dep INTEGER, reg TEXT,
+                    independent INTEGER NOT NULL, identified INTEGER NOT NULL, PRIMARY KEY(callsign,fr24_id,real_dep)
+                    ) WITHOUT ROWID""")
+                self._seed_number_sightings()
             self._commit()
         except BaseException:
             self._rollback()
@@ -244,6 +282,8 @@ class FR24Store:
                 self.log_fetch(query, kind, seen_at, p.http_status, len(p.rows), oldest_dep_ts=p.oldest_dep_ts,
                                has_more=p.has_more, history_page_ok=p.history_page_ok)
                 self.record_actual_receipts(p.rows, source, seen_at)
+                self._record_number_sightings(p.rows, source, seen_at, p.ok and p.history_page_ok
+                                              and p.http_status is not None and 200 <= p.http_status < 300)
             self._commit()
         except BaseException:
             self._rollback()
@@ -301,25 +341,24 @@ class FR24Store:
         if since_ts is not None:
             where.append("coalesce(real_dep, sched_dep, real_arr, sched_arr) >= ?")
             args.append(int(since_ts))
-        # Same dicts as _db_row_to_dict, built straight from plain tuples, and equal values share one object:
-        # sqlite returns a new str / int per cell, and a full-season load (~230k rows x 20 columns of airports,
-        # callsigns, types, sources, fetch times) would otherwise hold millions of duplicates (275 MB -> 150 MB for
-        # 229k rows). The unique fr24_id is left alone.
-        keys = list(ROW_COLS) + ["first_seen", "last_seen", "source"]
-        cols = list(ROW_COLS.values()) + ["first_seen", "last_seen", "source"]
-        q = (f"SELECT fr24_id, {', '.join(cols)} FROM flight_rows" + (" WHERE " + " AND ".join(where) if where else "")
+        for values in self._row_values(where, args):
+            yield dict(zip(_ROW_KEYS, values))
+
+    def build_rows(self):
+        return [_BuildRow(values) for values in self._row_values((), ())]
+
+    def _row_values(self, where, args):
+        q = (f"SELECT {', '.join(_ALL_COLS)} FROM flight_rows" + (" WHERE " + " AND ".join(where) if where else "")
              + " ORDER BY fr24_id")
-        live = keys.index("status_live")
+        live = _ROW_INDEX["status_live"]
         share = {}.setdefault
         cur = self.conn.cursor()
         cur.row_factory = None
         for t in cur.execute(q, args):
-            vals = [v if v is None else share(v, v) for v in t[1:]]
+            vals = [t[0]] + [v if v is None else share(v, v) for v in t[1:]]
             if vals[live] is not None:
                 vals[live] = bool(vals[live])
-            d = {"id": t[0]}
-            d.update(zip(keys, vals))
-            yield d
+            yield tuple(vals)
 
     def count_rows(self) -> int:
         return int(self.conn.execute("SELECT count(*) FROM flight_rows").fetchone()[0])
@@ -364,9 +403,43 @@ class FR24Store:
               r.get("origin_icao") or r.get("origin_iata") or None, r.get("dest_icao") or r.get("dest_iata") or None,
               source, at, r.get("real_arr"), r.get("registration"), r.get("number")) for r in rows if r.get("real_dep")))
 
-    def read_slot_history(self, rows):
+    def _record_number_sightings(self, rows, source, at, good_page):
+        """Keep the observed number (including missing) and independent discovery before flight_rows coalesces."""
+        observations = (number_sighting(r.get("id") or synthetic_id(r), r.get("real_dep"), r.get("callsign"),
+                                       r.get("number"), r.get("registration"), r.get("origin_icao") or r.get("origin_iata"),
+                                       r.get("dest_icao") or r.get("dest_iata"), r.get("status_generic"), source, at, good_page)
+                        for r in rows)
+        self.conn.executemany(_NUMBER_UPSERT, filter(None, observations))
+
+    def _seed_number_sightings(self):
+        """First writer only: retain evidence still recoverable before new fetches replace old receipts."""
+        verified = {(r[0],r[1]) for r in self.conn.execute("""
+            SELECT kind||':'||query,fetched_at FROM fetch_log WHERE kind IN ('board','reg')
+            GROUP BY kind,query,fetched_at HAVING count(*)=1 AND rows>0 AND http_status BETWEEN 200 AND 299
+            AND error IS NULL AND id NOT IN (SELECT id FROM slot_unverified_fetch)""")}
+        ambiguous = {r[0] for r in self.conn.execute("""SELECT fetched_at FROM fetch_log
+            WHERE kind IN ('flight','reg','board') GROUP BY fetched_at HAVING count(*)>1""")}
+        old = self.conn.execute("""SELECT r.fr24_id,r.real_dep,r.callsign,r.number,r.reg,r.orig,r.dest,
+                f.status_generic,r.source,r.fetched_at,1 AS receipt,0 AS single_seen
+            FROM slot_actual_receipts r LEFT JOIN flight_rows f USING(fr24_id)
+            UNION ALL
+            SELECT f.fr24_id,f.real_dep,f.callsign,f.number,f.reg,coalesce(f.orig_icao,f.orig_iata),
+                coalesce(f.dest_icao,f.dest_iata),f.status_generic,f.source,f.last_seen,0,f.first_seen=f.last_seen
+            FROM flight_rows f WHERE f.real_dep>0 AND NOT EXISTS
+                (SELECT 1 FROM slot_actual_receipts r WHERE r.fr24_id=f.fr24_id)""")
+        def observations():
+            for fid, dep, cs, num, reg, orig, dest, status, source, at, receipt, single_seen in old:
+                original = receipt or single_seen and at not in ambiguous
+                sighting = number_sighting(fid, dep, cs, num if original else None, reg, orig, dest, status,
+                                           source, at, original and (source, at) in verified)
+                if sighting is not None:
+                    yield sighting
+        self.conn.executemany(_NUMBER_UPSERT, observations())
+
+    def read_slot_history(self, rows, *, season=None):
+        """Read C4 provenance. Supply [start, end) for the whole-season flight-number audit."""
         from .slot_history import read_history
-        return read_history(self.conn, rows)
+        return read_history(self.conn, rows, season=season)
 
     def last_fetch(self, query: str, kind: str) -> dict[str, Any] | None:
         r = self.conn.execute("SELECT * FROM fetch_log WHERE query=? AND kind=? ORDER BY fetched_at DESC, id DESC LIMIT 1",

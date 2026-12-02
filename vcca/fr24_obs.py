@@ -286,9 +286,7 @@ def attribute_row(row: Mapping[str, Any], ctx: AttributionContext, *, default_nu
 
 
 def _ordered(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    rows = list(rows)
-    return [r for _, r in sorted(enumerate(rows), key=lambda ir: (SOURCE_ORDER.get(source_kind(ir[1].get("source")), 9),
-                                                                    ir[0]))]
+    return sorted(rows, key=lambda r: SOURCE_ORDER.get(source_kind(r.get("source")), 9))  # stable within source
 
 
 def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_numbers: Iterable[str],
@@ -299,6 +297,8 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
     """Rows -> ObsIndex: attribute, filter, dedup, normalise airports, set window/is_recent/is_current_sched."""
     rows = _ordered(rows)
     i2i = build_iata_to_icao(rows, iata_to_icao)
+    slot_facts = collect_facts(cfg, rows, i2i, slot_history or History())
+    del slot_history  # do not overlap receipt/physical dedup tables with the full legacy observation index
     ctx = build_attribution_context(cfg, rows, cao_numbers=cao_numbers, search_index=search_index)
     alias = cfg.airport_alias
     alias_routes: dict[str, set[RouteKey]] = defaultdict(set)
@@ -415,5 +415,5 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
     si = search_index or {}
     idx.search_numbers = frozenset(_u(k) for k in (si.get("by_flight") or {})) | frozenset(
         _u(k) for k in (si.get("by_callsign") or {}))
-    idx.slot_facts = collect_facts(cfg, rows, i2i, slot_history or History())
+    idx.slot_facts = slot_facts
     return idx

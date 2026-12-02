@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from . import util_time as ut
 from .models import DecisionCategory as C
 from .slot_evidence import Coverage, Movement, Slot, Undated, Window, evaluate_route
-from .slot_history import DAY, History
+from .slot_history import DAY, History, qualified_numbers
 
 
 @dataclass(slots=True)
@@ -35,8 +35,16 @@ def collect_facts(cfg, rows, i2i, history):
     from .fr24_obs import DROP_STATUSES, _int, identity_check, is_actual_row, normalize_airport
     facts = Facts(history=history)
     ops = tuple(cfg.target_ops)
+    season = cfg.season_start_ts, cfg.season_end_ts
+    if history.audit_season is None:
+        if iter(rows) is rows:
+            rows = list(rows)
+        numbers = qualified_numbers(rows, history, season)
+    else:
+        numbers = history.qualified_numbers if history.audit_season == season else {}
     physical = {}
     ids, conflicts = {}, set()
+    route_pool, reg_pool = {}, {}
     def upper(value):
         return str(value or "").strip().upper()
     def pending(idents, o, d, t):
@@ -84,7 +92,10 @@ def collect_facts(cfg, rows, i2i, history):
                     dest if dest and len(dest)==4 else "", dep or Undated(_int(r.get("real_arr")) or seen_at))
             continue
         key = (operating[:3], operating, orig, dest)
+        key = route_pool.setdefault(key,key)
+        orig, dest = key[2:]
         reg = upper(rec.reg if rec else r.get("registration"))
+        reg = reg_pool.setdefault(reg,reg)
         fid = str(r.get("id") or f"{operating}:{orig}:{dest}:{dep}:{reg}")
         arr = _int(rec.arr if rec else r.get("real_arr"))
         arr = arr if arr and arr >= dep else None
@@ -102,14 +113,20 @@ def collect_facts(cfg, rows, i2i, history):
                                                   max(old.seen or 0, flight.seen or 0) or None))
         else:
             physical[token] = key, flight
+    del ids
     for token, (key, f) in physical.items():
         if token in conflicts:
             continue
         facts.cutoff = max(facts.cutoff or 0, f.dep)
         if f.reg:
             facts.visits[key[0]][(f.dep+cfg.plan_tz_offset_min*60)//DAY].add(f.reg)
-        if cfg.season_start_ts-DAY <= f.dep:
+        if season[0]-DAY <= f.dep:
             facts.flights[key].append(f)
+    sources = {cs: ("flight:"+num,) for cs,num in numbers.items()
+               if cs.startswith(ops) and num == cfg.callsign_to_number(cs)}
+    # Matching only needs coverage from here on, not the per-FR24-ID receipt index.
+    facts.history = replace(history, flight_sources=sources, receipts={}, successful=set(), qualified_numbers={},
+                            overlapping_batches=set(), repeated_batches=set(), sample_batches=set())
     return facts
 
 
@@ -150,14 +167,27 @@ def _utc_bound(value, fallback, *, end=False):
     return int(t.timestamp()) + (DAY if end and len(value)==10 else 0)
 
 
-def library_window(cfg, r):
+def library_window(cfg, r, plans=()):
+    """Validity is operational: paired plan service dates or the season. Library time/days stay original."""
+    periods = []
+    offset = cfg.plan_tz_offset_min * 60
+    for p in plans:
+        if p.dep is None or p.start >= p.end:
+            continue
+        # Project each endpoint onto service-day midnights. This also handles an FD5-as-UTC
+        # plan and an original library departure on the opposite side of UTC midnight.
+        clock = p.dep * 60
+        def midnight(bound):
+            utc_day = (bound - clock + DAY - 1) // DAY
+            return (utc_day + (clock + offset)//DAY)*DAY - offset
+        periods.append((midnight(p.start), midnight(p.end)))
+    lo = min((a for a,b in periods), default=cfg.season_start_ts)
+    hi = max((b for a,b in periods), default=lo if plans else cfg.season_end_ts)
     try:
-        lo = max(cfg.season_start_ts, _utc_bound(r.start_date, cfg.season_start_ts))
-        hi = min(cfg.season_end_ts, _utc_bound(r.end_date, cfg.season_end_ts, end=True))
+        hi = min(hi, _utc_bound(r.end_date, hi, end=True))
     except (ValueError, OverflowError):
-        # The legacy library accepts free-text date cells. An unparseable period proves no due dates.
-        lo = hi = cfg.season_start_ts
-    return Window(ut.parse_hhmm(r.dep), ut.parse_hhmm(r.arr), r.days, lo, hi)
+        hi = lo  # unknown End Date cannot establish due dates
+    return Window(ut.parse_hhmm(r.dep), ut.parse_hhmm(r.arr), r.days, lo, hi, tuple(periods))
 
 
 def attach(cfg, decisions, groups, bindings, unused, facts):
@@ -170,7 +200,9 @@ def attach(cfg, decisions, groups, bindings, unused, facts):
         dst = d.target
         target = Window(ut.parse_hhmm(dst.dep), ut.parse_hhmm(dst.arr), dst.days, cfg.season_start_ts, cfg.season_end_ts)
         plans = plan_windows(cfg, groups[d.group_key], bindings[id(d)]) if bindings.get(id(d)) else ()
-        w = library_window(cfg, orig) if d.current else (plans[0] if plans else target)
+        w = library_window(cfg, orig, plans) if d.current else (plans[0] if plans else target)
+        if d.current:
+            target = replace(target, start=w.start, end=w.end, periods=w.periods)
         retained = d.category in (C.KEEP, C.KEEP_UNPLANNED, C.UPDATE, C.HOLD)
         originals = plans if not d.current and plans else (w,)
         different = (any((p.dep,p.arr) != (target.dep,target.arr) for p in originals) or

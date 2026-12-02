@@ -824,16 +824,21 @@ def dump_decisions(path: str | Path, meta: RunMeta, decisions: Iterable[Decision
     """Write ``{"schema_version": 1, "meta": {...}, "decisions": [...]}``. A ``.gz`` path (``decisions.json.gz``, what
     build writes) gets compact JSON in gzip (~1/17 of the indented text); a plain ``.json`` path the indented text."""
     path = Path(path)
-    payload = {
-        "schema_version": DECISIONS_SCHEMA_VERSION,
-        "meta": meta.to_dict(),
-        "decisions": [d.to_dict() for d in decisions],
-    }
+    header = {"schema_version": DECISIONS_SCHEMA_VERSION, "meta": meta.to_dict()}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     if path.suffix == ".gz":
-        write_json_gz(tmp, payload)
+        # Do not retain a second copy of every decision and two season-sized UTF-8/Unicode buffers.
+        encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+        with open(tmp, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as f:
+            f.write((encode(header)[:-1] + ',"decisions":[').encode("utf-8"))
+            for i, d in enumerate(decisions):
+                if i:
+                    f.write(b",")
+                f.write(encode(d.to_dict()).encode("utf-8"))
+            f.write(b"]}")
     else:
+        payload = {**header, "decisions": [d.to_dict() for d in decisions]}
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
     return path

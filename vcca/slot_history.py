@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from heapq import merge
+from itertools import groupby
+from operator import attrgetter
 from typing import Iterable, NamedTuple
 
 DAY = 86400
@@ -11,6 +14,11 @@ DAY = 86400
 def wrong_target(row, kind, query):
     identity = row.get("registration" if kind == "reg" else "number")
     return bool(identity and identity != query)
+
+
+def independent_source(source, reg):
+    kind, _, query = (source or "").partition(":")
+    return bool(query) and (kind == "board" or kind == "reg" and (not reg or reg == query))
 
 
 def departure_bound(rows: Iterable[dict], at: int) -> int | None:
@@ -58,6 +66,93 @@ class Receipt(NamedTuple):
     number: str | None
 
 
+class Sighting(NamedTuple):
+    cs: str
+    number: str                  # empty = missing, changed, or not attributable to the original actual
+    fid: str
+    dep: int
+    reg: str
+    independent: bool
+    identified: bool
+
+
+def number_sighting(fid, dep, cs, number, reg, orig, dest, status, source, at, verified):
+    if (not cs or not dep or dep <= 0 or at is not None and dep > at
+            or (status or "").lower() in ("canceled", "cancelled", "diverted")):
+        return None
+    if orig and dest and orig == dest:
+        return None
+    known = len(orig or "") in (3, 4) and len(dest or "") in (3, 4)
+    reg = (reg or "").upper()
+    return Sighting(cs.upper(), (number or "").upper(), fid, dep, reg,
+                    bool(known and verified and independent_source(source, reg)), known)
+
+
+def _qualified_number(sightings):
+    # For this callsign only, link all FR24 IDs and their observed (registration, takeoff)
+    # aliases. A corrected takeoff can link two earlier samples even after the third arrived.
+    number = None
+    parent, times, independent = {}, {}, set()
+    def root(fid):
+        while fid in parent:
+            p = parent[fid]
+            if p in parent:
+                parent[fid] = parent[p]
+            fid = p
+        return fid
+    for s in sightings:
+        if not s.identified:
+            continue
+        if not s.number or number is not None and s.number != number:
+            return None
+        number = s.number
+        fid = s.fid or (s.dep, s.reg)
+        peers = times.setdefault(s.dep, {})
+        others = peers.values() if not s.reg else (peers.get(""), peers.get(s.reg))
+        for other in others:
+            if other is not None:
+                a, b = root(other), root(fid)
+                if a != b:
+                    parent[a] = b
+        peers[s.reg] = fid
+        if s.independent:
+            independent.add(fid)
+    return number if len({root(f) for f in independent}) >= 3 else None
+
+
+def qualified_numbers(rows, history, season, ledger=()):
+    """Stream both sources by original callsign; retain identity aliases for just one callsign at a time."""
+    receipts = history.receipts
+    names = {}.setdefault
+    def callsign(r):
+        rec = receipts.get(r.get("id"))
+        cs = ((rec.callsign if rec else r.get("callsign")) or "").upper()
+        return names(cs, cs)
+    def originals():
+        for r in sorted(rows, key=callsign):
+            fid = r.get("id")
+            rec = receipts.get(fid)
+            if rec:
+                dep, cs, o, d, source, at, _, reg, number = rec
+                good = (source, at) in history.sample_batches and (source, at) not in history.repeated_batches
+            else:
+                dep, cs, o, d = history.signature(r)
+                source, at, reg, number = (r.get(k) for k in ("source","last_seen","registration","number"))
+                good = True  # an original row supplied directly, not a coalesced store row
+                if "first_seen" in r or "last_seen" in r:
+                    single = at and at == r.get("first_seen") and at not in history.overlapping_batches
+                    if not single:
+                        number = None  # the number may have come from a later schedule-only response
+                    good = single and (source, at) in history.sample_batches
+            if dep and season[0] <= dep < season[1]:
+                s = number_sighting(fid,dep,cs,number,reg,o,d,r.get("status_generic"),source,at,good)
+                if s and s.identified:
+                    yield s
+    by_cs = attrgetter("cs")
+    return {cs: n for cs, group in groupby(merge(originals(), ledger, key=by_cs), key=by_cs)
+            if (n := _qualified_number(group))}
+
+
 @dataclass(slots=True)
 class History:
     latest: dict[str, int] = field(default_factory=dict)
@@ -65,9 +160,14 @@ class History:
     successful: set[tuple[str, int]] = field(default_factory=set)
     snapshots: dict[str, list[FleetSnapshot]] = field(default_factory=dict)
     receipts: dict[str, Receipt] = field(default_factory=dict)
-    # Explicit, service-date-valid attestations of COMPLETE operating identities. The current FR24
-    # flight-number endpoint does not supply these: neither a matching number nor an empty page qualifies.
+    # Explicit per-date attestations take precedence over the season's observed-number rule.
     targets: dict[tuple[tuple, int], tuple[str, ...]] = field(default_factory=dict)
+    flight_sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    qualified_numbers: dict[str, str] = field(default_factory=dict)
+    audit_season: tuple[int, int] | None = None
+    overlapping_batches: set[int] = field(default_factory=set)
+    repeated_batches: set[tuple[str, int]] = field(default_factory=set)
+    sample_batches: set[tuple[str, int]] = field(default_factory=set)
 
     def proof(self, sources, start, end, cutoff, fresh_days):
         if not sources or any(s not in self.latest for s in sources):
@@ -95,7 +195,7 @@ class History:
                 row.get("origin_icao") or row.get("origin_iata"), row.get("dest_icao") or row.get("dest_iata"))
 
 
-def read_history(db, rows):
+def read_history(db, rows, *, season=None):
     """Never migrate or write. Old rows are usable only when the exact, unique homepage batch survived."""
     h = History()
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -106,12 +206,19 @@ def read_history(db, rows):
     bounds = "oldest_dep_ts" if migrated else "NULL"
     excluded = ({r[0] for r in db.execute("SELECT id FROM slot_unverified_fetch")}
                 if "slot_unverified_fetch" in tables else set())
-    batches, spans = {}, defaultdict(list)
+    batches, spans, logged_at, logged_batches = {}, defaultdict(list), set(), set()
     for i, k, q, at, sc, n, err, oldest in db.execute(
             f"SELECT id,kind,query,fetched_at,http_status,rows,error,{bounds} FROM fetch_log"):
         source = f"{k}:{q}"
+        if k in ("reg", "board", "flight"):
+            if at in logged_at:
+                h.overlapping_batches.add(at)
+            logged_at.add(at)
         old = not migrated or i <= legacy_end
         batch = (source, at)
+        if batch in logged_batches:
+            h.repeated_batches.add(batch)
+        logged_batches.add(batch)
         success = not err and sc is not None and 200 <= sc < 300 and i not in excluded
         if old and k in ("flight", "reg"):
             # Same target and second twice cannot be split into the two original responses.
@@ -119,6 +226,8 @@ def read_history(db, rows):
         if not success or old and not n:
             continue
         h.successful.add(batch)
+        if n and k in ("reg", "board"):
+            h.sample_batches.add(batch)
         h.latest[source] = max(at, h.latest.get(source, 0))
         if k in ("flight", "reg") and n and oldest and 0 < oldest <= at:
             spans[source].append((oldest, at))
@@ -147,4 +256,11 @@ def read_history(db, rows):
     if "slot_actual_receipts" in tables:
         h.receipts = {r[0]: Receipt(*r[1:]) for r in db.execute(
             "SELECT fr24_id,real_dep,callsign,orig,dest,source,fetched_at,real_arr,reg,number FROM slot_actual_receipts")}
+    h.audit_season = season or (0, 0)
+    if season:
+        ledger = ()
+        if "slot_number_sightings" in tables:
+            ledger = (Sighting(*r) for r in db.execute("""SELECT callsign,number,fr24_id,real_dep,reg,independent,identified
+                FROM slot_number_sightings WHERE identified AND real_dep >= ? AND real_dep < ? ORDER BY callsign""", season))
+        h.qualified_numbers = qualified_numbers(rows, h, season, ledger)
     return h

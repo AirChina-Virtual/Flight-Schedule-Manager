@@ -25,6 +25,10 @@ class Window:
     days: frozenset[int]
     start: int
     end: int  # exclusive
+    periods: tuple[tuple[int, int], ...] = ()  # disjoint paired plan periods; otherwise [start,end)
+
+    def active(self, t):
+        return self.start <= t < self.end and (not self.periods or any(a <= t < b for a,b in self.periods))
 
     def on_service_day(self, service, offset):
         """Return this schedule's UTC departure on a local date, if the window operates."""
@@ -32,7 +36,7 @@ class Window:
             return None
         day = service - (self.dep*60+offset)//DAY
         t = day*DAY+self.dep*60
-        return t if _weekday(day) in self.days and self.start <= t < self.end else None
+        return t if _weekday(day) in self.days and self.active(t) else None
 
     def occurrences(self, until, offset):
         """One absolute UTC pair per local service date for this effective timetable."""
@@ -40,7 +44,7 @@ class Window:
             return
         for day in range(self.start//DAY, min(until, self.end-1)//DAY+1):
             dep = day*DAY + self.dep*60
-            if _weekday(day) in self.days and self.start <= dep < self.end and dep <= until:
+            if _weekday(day) in self.days and self.active(dep) and dep <= until:
                 yield (dep+offset)//DAY, (dep, dep + ((self.arr-self.dep) % 1440)*60)
 
 
@@ -168,7 +172,7 @@ class Coverage:
         start = min(midnight, occ.ref-RADIUS)
         end = max(midnight+DAY-1, occ.ref+RADIUS)
         limit = self.cfg.thresholds.fresh_max_days
-        target = self.history.targets.get((key, day), ())
+        target = self.history.targets.get((key, day), self.history.flight_sources.get(key[1], ()))
         tl, tok = self.history.proof(target, start, end, self.cutoff, limit)
         fl, spans, reason = self.fleet(day)
         latest = max(tl or 0, fl or 0) or None
@@ -353,7 +357,7 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
             extra = [Occurrence(i, day, dep, arr, None, None)
                      for i,s in enumerate(slots) if s.target and not s.candidate
                      for day,(dep,arr) in s.target.occurrences(horizon, offset)
-                     if (i, day) not in scheduled and any(w.start <= dep < w.end for w in
+                     if (i, day) not in scheduled and any(w.active(dep) for w in
                                                           (s.plans if not s.rid and s.plans else (s.window,)))]
             added, _, used = match(extra, flights, available, cfg.thresholds.plan_attach, in_tolerance_only=True)
             for i,f in added.items():
@@ -392,7 +396,8 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
             if s.target:
                 w = s.target
                 t = w.on_service_day(o.service, offset)
-                if t is not None and within(t, t+((w.arr-w.dep)%1440)*60, flight, cfg.thresholds.plan_attach):
+                if (t is not None and (not s.rid or s.window.active(t))
+                        and within(t, t+((w.arr-w.dep)%1440)*60, flight, cfg.thresholds.plan_attach)):
                     count_target(o.row, _weekday(t//DAY), f)
         if o.own is None:
             continue

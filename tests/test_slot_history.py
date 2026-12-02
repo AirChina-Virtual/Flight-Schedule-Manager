@@ -103,11 +103,11 @@ class HistoryCapture(unittest.TestCase):
                 h = st.read_slot_history(list(st.iter_rows()))
                 self.assertEqual((h.receipts["A"].at,h.intervals["reg:B-1"]),(NOW,[(NOW-300,NOW)]))
             snapshots = []
-            def broken(st,rows):
+            def broken(st,rows,*,season):
                 snapshots.append(st.conn.in_transaction)
                 raise ValueError("bad optional snapshot")
             with patch.object(store.FR24Store,"read_slot_history",broken):
-                rows, extra, source = _load_fr24_rows(SimpleNamespace(cache_db=path),lambda _:None)
+                rows, extra, source = _load_fr24_rows(SimpleNamespace(cache_db=path,season_start_ts=0,season_end_ts=NOW),lambda _:None)
             self.assertEqual((snapshots,[r["id"] for r in rows],source),([True],["A"],"store"))
             self.assertNotIn("slot_history",extra)
 

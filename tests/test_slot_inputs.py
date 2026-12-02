@@ -40,12 +40,14 @@ class Inputs(unittest.TestCase):
         self.assertTrue(f.uncertain(KEY,"CA1001"))
         self.assertEqual(f.visits["CCA"][(dep+480*60)//DAY],{"B-1"})
 
-    def test_library_start_end_and_old_archive_do_not_recalculate(self):
+    def test_library_ignores_import_start_respects_end_and_leaves_old_archive_frozen(self):
         from vcca.slot_inputs import library_window
         r = models.RouteTarget("CCA","CCA1001","CA1001","ZBAA","ZSPD",dep="10:00",arr="12:00",
                                days=frozenset(range(7)),start_date="2026-11-02 10:01:00",end_date="2026-11-04 09:59:00")
         w = library_window(S.cfg(), r)
-        self.assertEqual([p[0] for _,p in w.occurrences(T, 480*60)], [ts("2026-11-03","10:00")])
+        departures = [p[0] for _,p in w.occurrences(T, 480*60)]
+        self.assertEqual(departures[0], ts("2026-10-25","10:00"))
+        self.assertEqual(departures[-2:], [ts("2026-11-02","10:00"),ts("2026-11-03","10:00")])
         d = models.Decision.from_dict({"category":"KEEP","target":r.to_dict()})
         self.assertIsNone(d.slot_evidence)
         row,detail = export_html._row(0,d,str,"")
