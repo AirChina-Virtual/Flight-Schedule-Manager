@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from itertools import takewhile
 
 from . import util_time as ut
 from .models import Confidence, Decision, DecisionCategory as C, ReasonCode as RC, RouteTarget
 from .reconcile import RETIRE_CATS, _changes, _day_shift
-from .slot_evidence import Slot
+from .slot_evidence import Slot, bank_pair, observed_bank
 from .slot_history import DAY
 from .slot_matching import within
 
@@ -77,15 +78,38 @@ def future_plan_days(row, t, days, cfg, effective):
     return future
 
 
-def retime_supported(row, t, days, cfg, cutoff):
-    # A library F can still be within tolerance of a nearby proposed clock.
-    # It is not one of the M flights required to actually retime this ID.
-    ids = {x["flight"] for x in row.d.slot_evidence["exceptions"] if x.get("bank")}
-    hits = [f for wd,by_id in row.samples(t,cfg).items() if wd in days
+def _original_flights(row, days, cfg):
+    """Owned flights on the original UTC weekdays, latest timetable clock first."""
+    shift = (ut.parse_hhmm(row.d.current.dep) + cfg.plan_tz_offset_min)//1440
+    return sorted((f for service,f in row.claims if (service-shift+3)%7 in days),
+                  key=lambda f:f.clock_dep, reverse=True)
+
+
+def retime_clock(row, t, keep, cfg, cutoff):
+    """Resolve a proposed retime from owned offsets on the retained original weekdays."""
+    if cutoff is None:
+        return None
+    evidence, cur, th = row.d.slot_evidence, row.d.current, cfg.thresholds
+    ids = {x["flight"] for x in evidence["exceptions"] if x.get("bank")}
+    if evidence["status"] == "flown":
+        # The original slot still flies. Only its uninterrupted trailing M flights
+        # can establish a switch; a nearby plan gives a candidate, not either clock.
+        tail = list(takewhile(lambda f:f.fid in ids, _original_flights(row,keep,cfg)))
+        pair = observed_bank([bank_pair(f,th) for f in tail],th)
+        if pair is None or not th.within(th.plan_attach,ut.circ_diff(pair[0],ut.parse_hhmm(t.dep)),
+                                       ut.circ_diff(pair[1],ut.parse_hhmm(t.arr))):
+            return None
+        t = replace(t,dep=ut.fmt_hm(pair[0]),arr=ut.fmt_hm(pair[1]))
+        ids = {f.fid for f in tail}
+    days = ut.shift_days(keep,_day_shift(cur.dep,t.dep))
+    hits = [(wd,f) for wd,by_id in row.samples(t,cfg).items() if wd in days
             for fid,(_,f) in by_id.items() if fid in ids]
-    th = cfg.thresholds
-    return cutoff is not None and len(hits)>=th.time_override_min_acts and any(
-        f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY for f in hits)
+    if evidence["status"]=="flown" and not days<={wd for wd,_ in hits}:
+        return None
+    if len(hits)>=th.time_override_min_acts and any(
+            f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY for _,f in hits):
+        return t.dep,t.arr
+    return None
 
 
 def published_near(f, dst, th):
@@ -100,16 +124,14 @@ def published_change(row, t, required, cfg, cutoff):
     cur, th = row.d.current, cfg.thresholds
     if cutoff is None:
         return 0
-    offset = cfg.plan_tz_offset_min*60
-    shift = (ut.parse_hhmm(cur.dep)*60+offset)//DAY
-    original = [(service,f) for service,f in row.claims if (service-shift+3)%7 in cur.days]
+    original = _original_flights(row,cur.days,cfg)
     suffix, weekdays = [], set()
-    for service,f in sorted(original,key=lambda p:p[1].clock_dep,reverse=True):
+    for f in original:
         if not published_near(f,t,th) or published_near(f,cur,th):
             break
         suffix.append(f)
         weekdays.add(((f.sched_dep-ut.parse_hhmm(t.dep)*60+DAY//2)//DAY+3)%7)
-    if (len(suffix)>=th.time_override_min_acts and required<=weekdays and any(published_near(f,cur,th) for _,f in original)
+    if (len(suffix)>=th.time_override_min_acts and required<=weekdays and any(published_near(f,cur,th) for f in original)
             and any(f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY
                     for f in suffix)):
         return len(suffix)
@@ -264,9 +286,13 @@ def initial(row, cfg, cutoff, effective):
     new_clock = (t.dep,t.arr)!=(cur.dep,cur.arr)
     shift = _day_shift(cur.dep,t.dep)
     required = ut.shift_days(keep,shift)
-    good = supported(row,t,cfg,cutoff)
     if not published and new_clock and status=="flown":
         published = published_change(row,t,required,cfg,cutoff)
+    offset_clock = retime_clock(row,t,keep,cfg,cutoff) if new_clock and not published else None
+    if offset_clock and offset_clock!=(t.dep,t.arr):
+        t = replace(t,dep=offset_clock[0],arr=offset_clock[1])
+        required = ut.shift_days(keep,_day_shift(cur.dep,t.dep))
+    good = supported(row,t,cfg,cutoff)
     # A shorter observed block at an unchanged scheduled departure is useful for
     # matching, but cannot by itself establish that the airline changed its arrival.
     unconfirmed = set()
@@ -279,7 +305,7 @@ def initial(row, cfg, cutoff, effective):
                 unconfirmed.add(wd)
     if new_clock and (unconfirmed or not all(day[w]["s"] in ("M","F") for w in keep)
                       or not required <= good.keys()
-                      or not (published or retime_supported(row,t,required,cfg,cutoff))):
+                      or not (published or offset_clock)):
         if status=="moved":
             held(row)
             why = (scope(unconfirmed)+"起飞未改，新到达缺少排班佐证，保持原值" if unconfirmed

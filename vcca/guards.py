@@ -5,7 +5,7 @@ from . import export_csv as csv, util_time as ut
 from .models import DecisionCategory as C, ReasonCode as RC
 from .reconcile import CREATE_CATS, RETIRE_CATS, _changes, _day_shift
 from .slot_actions import (create_weekdays, current_rate, future_plan_days, published_change, published_near,
-                           retime_supported, scope, sequence, supported)
+                           retime_clock, scope, sequence, supported)
 from .slot_history import DAY
 from .slot_inputs import _utc_bound
 
@@ -216,7 +216,7 @@ def action_error(row, handoffs, admitted, cfg, cutoff):
     if (t.dep,t.arr)!=(cur.dep,cur.arr) and not rounded:
         hits = supported(row,t,cfg,cutoff)
         if (any(day.get(w,{}).get("s") not in ("F","M") for w in kept) or not required<=hits.keys()
-                or not (retime_supported(row,t,required,cfg,cutoff) or published_change(row,t,required,cfg,cutoff))):
+                or not (retime_clock(row,t,kept,cfg,cutoff)==(t.dep,t.arr) or published_change(row,t,required,cfg,cutoff))):
             return "目标起降时刻没有覆盖保留星期的改时实飞"
         if e["status"]=="moved" and e["bank"]!=f"{t.dep}-{t.arr}":
             return "改时目标与已确认的时段不符"

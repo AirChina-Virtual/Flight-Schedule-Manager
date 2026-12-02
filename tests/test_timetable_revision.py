@@ -2,8 +2,11 @@
 import unittest
 from dataclasses import replace
 
+from tests.test_reconcile import cfg
 from tests.test_slot_safety import CS, NUM, O, D, X, fly, lib, plan, result
 from vcca.models import DecisionCategory as C
+from vcca.reconcile import apply_decisions, run_reconcile
+from vcca.slot_history import DAY, History
 
 
 def run(legs=(),routes=(),fs=()):
@@ -55,6 +58,50 @@ class TimetableRevision(unittest.TestCase):
         # The plan also proposes the new clock. A real timetable change is not a 35-minute delay.
         d, = run([plan("00:00",{1,2})],[lib(1,"23:25",{0,1})],fs)
         self.assertEqual((d.category,d.target.dep,d.target.days),(C.UPDATE,"00:00",{1,2}))
+
+    def test_reassigned_plan_does_not_retime_an_intermittently_early_monday(self):
+        conf, now = cfg(), X.ts(2026,12,2,4,6)
+        key = ("CAO","CAO1056","KORD","ZSPD")
+        _, cs, orig, dest = key
+        fleets = conf.fleet_rules.fixed_fleets["CAO"]
+        routes = [X.vroute(11510257,cs,orig,dest,"04:15","18:00",{1},fleets=fleets),
+                  X.vroute(14456844,cs,orig,dest,"06:05","22:37",{0},fleets=fleets)]
+        leg = X.leg(cs,orig,dest,"03:15","18:00",{1},fd2="77F")
+        # No published arrivals. The two early Mondays bracket two flights at the library slot.
+        rows = [dict(X.row("CA1056",cs,orig,dest,X.ts(2026,11,d,h,m),block_min=block,ac="B77L"),
+                     sched_arr=None,first_seen=now,last_seen=now)
+                for d,h,m,block in ((9,4,5,815),(16,5,30,990),(23,6,5,992),(30,4,5,855))]
+        rows.append(X.row("CA9999","CCD9999","ZGGG","ZBAA",now-300))  # snapshot cutoff
+        src = "flight:CA1056"
+        history = History(latest={src:now},intervals={src:[(X.ts(2026,10,23),now)]},
+                          targets={(key,X.ts(2026,11,d)//DAY):(src,) for d in (3,10,17,24)})
+        inp = X.inputs(conf,[leg],X.snapshot(routes),rows,history=history)
+        first = run_reconcile(conf,inp,now=now)
+        actions = {d.vroute_id:d.category for d in first.decisions if d.vroute_id}
+        self.assertEqual(actions,{"11510257":C.RETIRE_DEFERRED,"14456844":C.KEEP_UNPLANNED})
+
+        applied = replace(inp.vamsys,routes=apply_decisions(routes,first.decisions))
+        second = run_reconcile(conf,inp,vamsys=applied,now=now)
+        monday = next(d for d in second.decisions if d.vroute_id=="14456844")
+        self.assertTrue(monday.plan_refs)  # The still-active ID now has the plan.
+        self.assertEqual((monday.slot_evidence["status"],monday.target.days),("flown",{0}))
+        self.assertEqual((monday.category,monday.target.dep,monday.target.arr,monday.changes),
+                         (C.KEEP,"06:05","22:37",[]))
+        self.assertEqual(first.meta.guard["I4"]["n"],0,first.meta.warnings)
+
+    def test_consecutive_new_published_departures_can_use_an_inferred_arrival(self):
+        fs = fly("06:05",{0},end=(2026,11,9)) + fly("04:05",{0},start=(2026,11,16))
+        for plan_time in ("04:05","04:15"):
+            with self.subTest(plan_time=plan_time):
+                d, = run([plan(plan_time,{0})],[lib(1,"06:05",{0})],[dict(f,sched_arr=None) for f in fs])
+                self.assertEqual((d.category,d.target.dep,d.target.arr,d.target.days),(C.UPDATE,"04:05","06:05",{0}))
+
+    def test_consecutive_actual_only_offsets_still_prove_a_new_arrival(self):
+        fs = fly("08:00",{0},end=(2026,11,9)) + fly("08:00",{0},start=(2026,11,16),block_min=210)
+        fs = [dict(f,real_dep=f["sched_dep"],real_arr=f["sched_arr"],sched_dep=None,sched_arr=None) for f in fs]
+        p = X.leg(CS,O,D,"08:00","11:30",{0})
+        d, = run([p],[lib(1,"08:00",{0})],fs)
+        self.assertEqual((d.category,d.target.dep,d.target.arr),(C.UPDATE,"08:00","11:30"))
 
     def test_one_recurring_scheduled_departure_with_a_variable_arrival(self):
         fs = [X.row(NUM,CS,O,D,X.ts(2026,11,day,h,m),block_min=block)

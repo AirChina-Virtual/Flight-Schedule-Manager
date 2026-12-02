@@ -270,7 +270,11 @@ def scheduled_move(records, th, *, published_only=False):
     if any(r.flight.sched_dep is None or r.flight.clock_arr is None
            or published_only and r.flight.sched_arr is None for r in records):
         return None
-    pairs = [bank_pair(r.flight,th) for r in records]
+    return observed_bank([bank_pair(r.flight,th) for r in records],th)
+
+
+def observed_bank(pairs, th):
+    """Select an observed pair with one departure band and no competing supported arrival."""
     dep_tol,arr_tol = th.plan_attach
     def hits(b):
         return {i for i,(d,a) in enumerate(pairs) if _diff(d,b[0])<=dep_tol and _diff(a,b[1])<=arr_tol}
