@@ -110,8 +110,8 @@ class WebTestCase(unittest.TestCase):
             rd.mkdir()
             dump_decisions(rd / "decisions.json", m, d)
         (cls.sdir / "output" / RUN / CSV_NAME).write_bytes(b"a,b\r\n1,2\r\n")
-        (cls.sdir / "output" / RUN / "summary.json").write_text(json.dumps({"counts": {"UPDATE": 1}}),
-                                                                 encoding="utf-8")
+        summary = {"counts": {"UPDATE": 1}, "guard": {f"I{i}": int(i==6) for i in range(1,7)}}
+        (cls.sdir / "output" / RUN / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
         cls.env = mock.patch.dict(os.environ, {"VCCA_HOME": str(cls.home)})
         cls.env.start()
         webapp.set_user(cls.state, "alice", "correct horse", iterations=1000)
@@ -268,12 +268,26 @@ class TestReadApis(WebTestCase):
         self.assertEqual([r["name"] for r in d["runs"]], [RUN, PREV])
         self.assertEqual(d["runs"][0]["csv"], [CSV_NAME])
         self.assertEqual(d["runs"][0]["counts"], {"UPDATE": 1})
+        self.assertEqual(d["runs"][0].get("guard"), {f"I{i}":int(i==6) for i in range(1,7)})
+        self.assertIsNone(d["runs"][1]["guard"])  # historical run, never checked
         for run in d["runs"]:
             self.assertEqual(run.get("cat_zh", {}).get("CREATE_EXTRA_SLOT"), "FR24 发现的计划漏列时段")
         st, d = self.authed("GET", f"/api/runs/{RUN}", query=f"season={SEASON}")
         self.assertEqual(st, 200)
         self.assertEqual(d["files"][0]["name"], CSV_NAME)
         self.assertEqual(d["earlier_runs"], [PREV])
+
+    def test_build_only_run_lists_guard_from_archive(self):
+        rd = self.sdir / "output" / "2026-12-02_0406"
+        rd.mkdir()
+        self.addCleanup(shutil.rmtree,rd)
+        meta, ds, _ = W.world()
+        meta.guard = {f"I{i}":{"n":int(i==6),"keys":[]} for i in range(1,7)}
+        dump_decisions(rd/"decisions.json.gz",meta,ds)
+        _, data = self.authed("GET","/api/runs",query=f"season={SEASON}")
+        row, = [r for r in data["runs"] if r["name"]==rd.name]
+        self.assertEqual(row["guard"],{f"I{i}":int(i==6) for i in range(1,7)})
+        self.assertFalse(row["exported"])
 
     def test_report_payload(self):
         st, d = self.authed("GET", f"/api/runs/{RUN}/report", query=f"season={SEASON}")

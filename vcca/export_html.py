@@ -44,7 +44,7 @@ HTML_NAME = "report.html"
 REPORT_FILE = "report.json.gz"                 # payload without the per-row detail
 DETAIL_FILE = "report_detail.json.gz"          # [detail of row i, ...]
 #: bump when the payload changes: older report files are then rewritten on first view
-REPORT_VERSION = 6
+REPORT_VERSION = 7
 
 #: reasons of the "去回程缺失" filter (a rotation with one leg missing from the plan)
 ROTATION_CODES = (ReasonCode.ROTATION_GAP_LEG, ReasonCode.HOLD_ROTATION_GAP_BLIND)
@@ -52,6 +52,7 @@ AUDIT_ROUTES_SHOWN = 12
 
 #: review flag -> short note shown in the result table
 REVIEW_NOTE = {
+    "GUARD_DOWNGRADED": "兜底降级",
     "FLEET_PROOF_REVIEW": "机队证明", "SLOT_MOVED": "改时待核", "SLOT_DUPLICATE": "时段重复",
     "SLOT_ABSENT": "时段未执行", "SLOT_STOPPED": "季中停飞", "SLOT_CONFLICT": "同日班次冲突",
     "SLOT_EVIDENCE_INSUFFICIENT": "建议修改缺证", "WEEKDAY_COVERED_ELSEWHERE": "星期已有承接",
@@ -335,6 +336,7 @@ def build_payload(meta: RunMeta, decisions: Sequence[Decision], cfg: "Config | N
                      "fr24_latest": RS.fmt_ts(meta.fr24_latest_ts),
                      "fr24_last_fetch": RS.fmt_utc_str(meta.fr24_last_fetch)},
         "summary": summary,
+        "guard": meta.guard,
         "csv": [{"key": k, "name": XC.csv_filename(k, n), "n": n} for k, n in csv_plan.counts.items()],
         "cats": cats, "cat_zh": CATEGORY_ZH,
         "airports": airport_names(codes, cfg, vamsys),

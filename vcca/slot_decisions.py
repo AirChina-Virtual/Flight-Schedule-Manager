@@ -298,7 +298,8 @@ def candidates(R, key, remaining, lines, plans, existing, gap, minority, coverag
 
 
 def classify(R, groups, gaps):
-    from .slot_transfers import settle
+    from .guards import check_actions
+    from .slot_transfers import check_duplicates, settle
     lines = Lines(R)
     by_key, plans = prepare(R,groups,lines)
     secondary, redirected = defaultdict(list), []
@@ -368,7 +369,8 @@ def classify(R, groups, gaps):
                                  others={k[1]:len(v) for k,v in alternatives.items()})
         if key not in existing or rows or key in plans:
             rows.extend(candidates(R,key,remaining,lines,plans,existing,gaps.get(key),minority,coverage,a.unsettled))
-        settle(rows,R.cfg,lines.cutoff,R.eff)
+        admitted = {r:r.d.target for r in rows}
+        handoffs = settle(rows,R.cfg,lines.cutoff,R.eff,R.guards,lines.season.get(key,()))
         for row in rows:
             finish(row,R.cfg,lines.cutoff)
             R.add(row.d)
@@ -378,5 +380,7 @@ def classify(R, groups, gaps):
                 R.hits["create_min_acts"] += 1
             if any(r.code==RC.SLOT_ABSENT for r in row.d.reasons):
                 R.hits["absent_min_weeks"] += 1
+        check_actions(rows,handoffs,admitted,R.cfg,lines.cutoff,R.eff,R.guards)
+        check_duplicates(rows,R.cfg,R.eff,R.guards)
     for d,target in redirected:
         d.slot_evidence["target"] = target

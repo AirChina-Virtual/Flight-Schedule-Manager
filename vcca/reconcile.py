@@ -390,7 +390,9 @@ class _R:
         self.hits: Counter = Counter()
         self.decisions: list[Decision] = []
         self.consumed: set[str] = set()
-        self.warnings: list[str] = []
+        from .guards import Guards
+        self.guards = Guards()
+        self.warnings = self.guards.warnings
 
     def ev(self, key: RouteKey) -> Evidence:
         key = tuple(key)
@@ -403,7 +405,7 @@ class _R:
     # ---------------------------------------------------------------- decision factory
     def add(self, d: Decision) -> Decision:
         if d.category in REPORT_CATS and d.needs_review:
-            d.review_flags = [f for f in d.review_flags if f == RC.SLOT_CONFLICT]
+            d.review_flags = [f for f in d.review_flags if f in (RC.SLOT_CONFLICT, RC.GUARD_DOWNGRADED)]
             d.needs_review = bool(d.review_flags)
         if d.vroute_id:
             self.consumed.add(d.vroute_id)
@@ -507,6 +509,23 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     """Pure reconciliation. With a resolved alias snapshot, groups, gaps and observations already use its codes.
     Existing callers may supply gaps in plan codes without a snapshot."""
     now_dt = ut.ts_to_dt(now) if now is not None else _dt.datetime.now(ut.UTC)
+    def one(snapshot):
+        return _reconcile_once(cfg,plan,groups,rotation_gaps,snapshot,evidence,index,now_dt,airport_names,aliases)
+
+    result, guards = one(vamsys)
+    # An unchanged snapshot with identical inputs and clock necessarily yields the same decisions.
+    if not guards.rules["I4"]["n"] and any(_effective(d) for d in result.decisions):
+        replay, _ = one(_applied_snapshot(vamsys,result.decisions))
+        for d in replay.decisions:
+            if _effective(d):
+                fields = "；".join(f"{'星期' if c.field=='days' else c.field} {c.old} → {c.new}" for c in d.changes)
+                guards.hit("I4",d.target.key,f"套用本批后重算仍有 {d.category}（{d.vroute_id or d.target.dep or d.target.orig}）"
+                           + (f"：{fields}" if fields else ""))
+    return result
+
+
+def _reconcile_once(cfg, plan, groups, rotation_gaps, vamsys, evidence, index, now_dt, airport_names, aliases):
+    """One pass on an immutable input snapshot (also used for the I4 in-memory replay)."""
     eff = cfg.effective_time(now_dt)
     R = _R(cfg, vamsys, evidence, index, eff)
     th = cfg.thresholds
@@ -545,6 +564,10 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
 
     # ------------------------------------------------------------------ meta
     decisions = R.decisions
+    from .guards import check_airports
+    check_airports(decisions,vamsys,aliases,eff,R.guards)
+    for key,error in _closure_issues(decisions,vamsys):
+        R.guards.hit("I4",key,error)
     counts = Counter(str(d.category) for d in decisions)
     alias_routes = {k: set(v) for k, v in index.alias_routes.items()}
     for key, group in groups.items():
@@ -567,13 +590,13 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
         thresholds={**{k: (list(map(list, v)) if k == "bank_merge" else (list(v) if isinstance(v, tuple) else v))
                        for k, v in th.as_dict().items()}, "weekday_drop_min_coverage": _drop_coverage(th)},
         threshold_hits=dict(sorted(R.hits.items())), counts=dict(sorted(counts.items())),
-        warnings=list(R.warnings),
+        guard=R.guards.rules, warnings=R.warnings,
         airport_aliases=aliases.rows, alias_conflicts=aliases.conflicts,
         alias_route_counts={k: len(v) for k, v in alias_routes.items()},
     )
-    res = BuildResult(decisions=decisions, meta=meta, threshold_hits=R.hits, warnings=list(R.warnings))
+    res = BuildResult(decisions=decisions, meta=meta, threshold_hits=R.hits, warnings=R.warnings)
     res.target_states = target_states_from(R.ev_cache, decisions, cfg)
-    return res
+    return res, R.guards
 
 
 # =====================================================================================================================
@@ -582,27 +605,29 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
 def check_closure(decisions: Iterable[Decision], vamsys: "VamsysSnapshot") -> list[str]:
     """Plan 5.8 E / 8.1: each commercial VAMSYS route id in exactly one VROUTE_CATEGORIES decision; returns
     error strings (empty = closed)."""
-    errs = []
-    comm = {r.id for r in vamsys.commercial_routes}
+    return [error for _,error in _closure_issues(decisions,vamsys)]
+
+
+def _closure_issues(decisions, vamsys):
+    comm = {r.id:r.key for r in vamsys.commercial_routes}
     seen = Counter()
+    referenced = {}
     for d in decisions:
         if d.category in VROUTE_CATEGORIES:
             if not d.vroute_id:
-                errs.append(f"{d.category} 决策缺少 vroute_id: {d.target.key}")
+                yield d.target.key,f"{d.category} 决策缺少 vroute_id: {d.target.key}"
                 continue
             seen[d.vroute_id] += 1
+            referenced[d.vroute_id] = d.target.key
             if d.vroute_id not in comm:
-                errs.append(f"{d.category} 引用的 {d.vroute_id} 不是 VAMSYS 商业航线")
+                yield d.target.key,f"{d.category} 引用的 {d.vroute_id} 不是 VAMSYS 商业航线"
         elif d.vroute_id:
-            errs.append(f"{d.category} 决策不应带 vroute_id ({d.vroute_id})")
+            yield d.target.key,f"{d.category} 决策不应带 vroute_id ({d.vroute_id})"
     for rid, n in sorted(seen.items()):
         if n > 1:
-            errs.append(f"VAMSYS 航线 {rid} 出现在 {n} 条决策中")
-    for rid in sorted(comm - set(seen)):
-        errs.append(f"VAMSYS 航线 {rid} 没有去向")
-    if not errs and len(seen) != len(comm):
-        errs.append(f"去向总数 {len(seen)} ≠ 商业航线数 {len(comm)}")
-    return errs
+            yield referenced[rid],f"VAMSYS 航线 {rid} 出现在 {n} 条决策中"
+    for rid in sorted(comm.keys() - seen.keys()):
+        yield comm[rid],f"VAMSYS 航线 {rid} 没有去向"
 
 
 def _vroute_from_target(base: VRoute | None, t: RouteTarget, rid: str) -> VRoute:
@@ -636,11 +661,12 @@ def apply_decisions(routes: Sequence[VRoute], decisions: Iterable[Decision]) -> 
 
 def effective_changes(decisions: Iterable[Decision]) -> Counter:
     """Count decisions that would change VAMSYS (CREATE_*, UPDATE with changes, RETIRE* with changes)."""
-    c = Counter()
-    for d in decisions:
-        if d.category in CREATE_CATS or (d.category == C.UPDATE and d.changes) or (d.category in RETIRE_CATS and d.changes):
-            c[str(d.category)] += 1
-    return c
+    return Counter(str(d.category) for d in decisions if d.category!=C.AIRPORT_ADD and _effective(d))
+
+
+def _effective(d):
+    return d.category in CREATE_CATS or d.category==C.AIRPORT_ADD or (
+        (d.category==C.UPDATE or d.category in RETIRE_CATS) and bool(d.changes))
 
 
 _UNCERTAIN_CATS = RETIRE_CATS | CREATE_CATS | {C.WATCH_PLAN, C.CHARTER, C.HOLD}
@@ -803,18 +829,19 @@ def idempotency_check(cfg: "Config", inp: BuildInputs, result: BuildResult, *, n
                       ) -> tuple[Counter, BuildResult]:
     """Plan 8.2: apply ``result`` to the VAMSYS snapshot in memory and rebuild; returns (remaining effective
     changes by category, second result). Empty Counter = idempotent."""
-    from .vamsys import VAirport
+    res2 = run_reconcile(cfg, inp, vamsys=_applied_snapshot(inp.vamsys,result.decisions), now=now)
+    return effective_changes(res2.decisions), res2
 
-    vam = inp.vamsys
-    routes = apply_decisions(vam.routes, result.decisions)
+
+def _applied_snapshot(vam, decisions):
+    from .vamsys import VAirport
+    routes = apply_decisions(vam.routes, decisions)
     airports = dict(vam.airports)
-    for d in result.decisions:
+    for d in decisions:
         if d.category == C.AIRPORT_ADD:
             airports[d.target.orig] = VAirport(code=d.target.orig, icao=d.target.orig, iata="",
                                                name=d.details.get("name", ""))
-    vam2 = dataclasses.replace(vam, routes=routes, airports=airports)
-    res2 = run_reconcile(cfg, inp, vamsys=vam2, now=now)
-    return effective_changes(res2.decisions), res2
+    return dataclasses.replace(vam, routes=routes, airports=airports)
 
 
 def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, write_targets: bool = True) -> Path:
@@ -830,9 +857,19 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
     res = run_reconcile(cfg, inp)
     errs = check_closure(res.decisions, inp.vamsys)
     if errs:
-        for e in errs[:30]:
-            log("去向核账错误：" + e)
-        raise RuntimeError(f"去向核账不平（{len(errs)} 处），未写出 decisions.json")
+        # Keep the existing fail-closed build contract, but leave a readable guard report.
+        from . import export_html as H, report_summary as RS
+        from tempfile import mkdtemp
+        rd = Path(run_dir) if run_dir else cfg.new_run_dir()
+        rd.mkdir(parents=True,exist_ok=True)
+        if any(rd.iterdir()):
+            rd = Path(mkdtemp(prefix="I4-",dir=rd))  # never overwrite an earlier successful run
+        payload = H.build_payload(res.meta,res.decisions,cfg,vamsys=inp.vamsys)
+        payload["summary"]["warnings"].append("去向核账失败，本次未生成导入 CSV")
+        files = H.write_report_files(rd,payload)
+        RS.write_summary(rd,res.meta,res.decisions,files=files,vamsys=inp.vamsys,
+                         warnings=["去向核账失败，本次未生成导入 CSV"])
+        raise RuntimeError(f"去向核账不平（{len(errs)} 处），未写出 decisions.json；诊断报告：{rd}")
     log(f"去向核账通过：{len(inp.vamsys.commercial_routes)} 条商业航线各有一个去向")
     source = inp.source
     del inp  # the archive only needs final decisions, not the FR24/plan indexes

@@ -619,6 +619,11 @@ class FullDataAcceptanceTest(unittest.TestCase):
         ch, res2 = R.idempotency_check(cfg(), self.inp, self.res, now=X.NOW)
         self.assertEqual(dict(ch), {})
 
+    def test_normal_data_has_no_guard_downgrades_or_program_errors(self):
+        guards = getattr(self.res.meta, "guard", {}) or {}
+        self.assertEqual({k:v["n"] for k,v in guards.items() if k!="I6"},
+                         dict.fromkeys(("I1","I2","I3","I4","I5"),0), self.res.meta.warnings)
+
 
 if __name__ == "__main__":
     unittest.main()

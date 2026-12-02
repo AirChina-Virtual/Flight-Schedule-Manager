@@ -15,6 +15,7 @@ import dataclasses
 import datetime as _dt
 import gzip
 import json
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -213,6 +214,7 @@ class ReasonCode(StrEnum):
     WEEKDAY_COVERED_ELSEWHERE = "WEEKDAY_COVERED_ELSEWHERE"
     FLEET_PROOF_REVIEW = "FLEET_PROOF_REVIEW"
     SLOT_CONFLICT = "SLOT_CONFLICT"
+    GUARD_DOWNGRADED = "GUARD_DOWNGRADED"
 
 
 #: Chinese templates for ``describe_reason`` (str.format with Reason.params; missing params render as '?').
@@ -227,6 +229,7 @@ REASON_TEXT: dict[str, str] = {
     ReasonCode.WEEKDAY_COVERED_ELSEWHERE: "{scope}由库行 {ids} 承接",
     ReasonCode.FLEET_PROOF_REVIEW: "机队证明：{scope}（{proof}）",
     ReasonCode.SLOT_CONFLICT: "同一服务日缺少两班独立实飞：{scope}",
+    ReasonCode.GUARD_DOWNGRADED: "兜底检查 {rule}：{from} 降为待观察",
     ReasonCode.PLAN_FR24_CONFIRMED: "计划+FR24双确认（实飞{acts}班）",
     ReasonCode.PLAN_NOT_FLOWN: "计划有但FR24未飞（{state}）",
     ReasonCode.NO_DATA_REFETCH: "未抓到FR24数据，需补抓",
@@ -827,6 +830,11 @@ class RunMeta:
     alias_route_counts: dict[str, int] = field(default_factory=dict)
     slot_cutoff_ts: int | None = None
     plan_tz_offset_min: int | None = None
+    guard: dict[str, dict] | None = None       # None = historical run, not checked
+
+    @property
+    def guard_counts(self) -> dict[str, int] | None:
+        return {rule: item["n"] for rule, item in self.guard.items()} if self.guard is not None else None
 
     def to_dict(self) -> dict:
         return _jsonable(dataclasses.asdict(self))
@@ -895,6 +903,18 @@ def load_decisions(path: str | Path) -> tuple[RunMeta, list[Decision]]:
     if ver != DECISIONS_SCHEMA_VERSION:
         raise ValueError(f"{path}: unsupported decisions schema_version {ver!r} (expected {DECISIONS_SCHEMA_VERSION})")
     return RunMeta.from_dict(payload["meta"]), [Decision.from_dict(d) for d in payload["decisions"]]
+
+
+def read_run_header(path: Path) -> RunMeta:
+    """Read only the metadata preceding the decisions array (compact gzip and historical indented JSON)."""
+    with (gzip.open if path.suffix==".gz" else open)(path,"rb") as f:
+        prefix = bytearray()
+        while chunk := f.read(8192):
+            prefix.extend(chunk)
+            stop = re.search(rb',\s*"decisions"\s*:\s*\[', prefix)
+            if stop:
+                return RunMeta.from_dict(json.loads(prefix[:stop.start()]+b"}")["meta"])
+    raise ValueError(f"{path}: missing decisions array")
 
 
 # =====================================================================================================================

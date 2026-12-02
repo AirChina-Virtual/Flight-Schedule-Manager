@@ -63,6 +63,20 @@ def create_weekdays(row, t, cfg, cutoff):
     return supported(row,t,cfg,cutoff,min_weeks=1 if row.planned else 2)
 
 
+def future_plan_days(row, t, days, cfg, effective):
+    """Weekdays with an actual plan occurrence left at the import clock and effective date."""
+    from .slot_inputs import _utc_bound, library_window
+    eff = _utc_bound(effective,cfg.season_start_ts)
+    offset = cfg.plan_tz_offset_min*60
+    future = set()
+    for p in row.slot.plans:
+        proposed = ut.shift_days(p.days,_day_shift(ut.fmt_hm(p.dep),t.dep))
+        extrapolated = t.days-ut.shift_days(row.d.details["plan_days"],_day_shift(row.d.details["plan_dep"],t.dep))
+        w = replace(library_window(cfg,t,(p,)),days=days & (proposed|extrapolated))
+        future.update((time//DAY+3)%7 for _,(time,_) in w.occurrences(w.end,offset) if time>=eff)
+    return future
+
+
 def retime_supported(row, t, days, cfg, cutoff):
     # A library F can still be within tolerance of a nearby proposed clock.
     # It is not one of the M flights required to actually retime this ID.
@@ -172,16 +186,7 @@ def initial(row, cfg, cutoff, effective):
         days = t.days & good.keys()
         expired = False
         if row.planned and days:
-            from .slot_inputs import _utc_bound, library_window
-            eff = _utc_bound(effective,cfg.season_start_ts)
-            offset = cfg.plan_tz_offset_min*60
-            future = set()
-            for p in row.slot.plans:
-                proposed = ut.shift_days(p.days,_day_shift(ut.fmt_hm(p.dep),t.dep))
-                extrapolated = t.days-ut.shift_days(d.details["plan_days"],_day_shift(d.details["plan_dep"],t.dep))
-                w = replace(library_window(cfg,t,(p,)),days=days & (proposed|extrapolated))
-                future.update((time//DAY+3)%7 for _,(time,_) in w.occurrences(w.end,offset) if time>=eff)
-            days &= future
+            days &= future_plan_days(row,t,days,cfg,effective)
             expired = not days
         if status == "flown" and row.minimum and days and sum(len(good[w]) for w in days) >= row.minimum:
             d.category = row.create_as

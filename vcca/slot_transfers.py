@@ -3,6 +3,8 @@ from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from itertools import combinations
 
+from . import export_csv as csv, util_time as ut
+from .guards import guard_creates
 from .models import DecisionCategory as C, ReasonCode as RC
 from .reconcile import CREATE_CATS, _day_shift
 from .slot_actions import covered_by, create_weekdays, current_rate, held, move_labels, scope, sequence, supported, window
@@ -14,17 +16,24 @@ from .slot_matching import RADIUS
 KEPT = {C.KEEP,C.KEEP_UNPLANNED,C.UPDATE}
 
 
-def departures(row,t,cfg,eff,*,bound_plan=False):
+def departures(row,t,cfg,eff,*,bound_plan=False,departure_only=False):
     """Effective UTC departures. Start Date matters for import, not historical evidence."""
     w = window(t,row.slot.window)
-    try:
-        lo = max(eff,_utc_bound(t.start_date,cfg.season_start_ts))
-        hi = _utc_bound(t.end_date,cfg.season_end_ts,end=True)
-    except (ValueError,OverflowError):
-        # With unknown dates the ID cannot guarantee a handoff, but it could still occupy this day.
-        if bound_plan:
-            return []
-        lo,hi = eff,cfg.season_end_ts
+    if departure_only and w.arr is None:
+        w = replace(w,arr=w.dep)  # occupancy needs only a scheduled departure
+    if departure_only:
+        # For I6, an unknown boundary cannot invalidate the other, known boundary.
+        lo = max(eff,_audit_bound(t.start_date,cfg.season_start_ts)[0])
+        hi = _audit_bound(t.end_date,cfg.season_end_ts,end=True)[0]
+    else:
+        try:
+            lo = max(eff,_utc_bound(t.start_date,cfg.season_start_ts))
+            hi = _utc_bound(t.end_date,cfg.season_end_ts,end=True)
+        except (ValueError,OverflowError):
+            # With unknown dates the ID cannot guarantee a handoff, but it could still occupy this day.
+            if bound_plan:
+                return []
+            lo,hi = eff,cfg.season_end_ts
     if bound_plan:
         w = replace(w,start=max(lo,w.start),end=min(hi,w.end))
     else:
@@ -44,9 +53,97 @@ def close_pairs(left,right):
             yield i,j
 
 
-def settle(rows,cfg,cutoff,effective):
-    if not rows:
+def overlaps(sa,sb):
+    """First concrete UTC date pair per pair of scheduled weekdays (also across midnight)."""
+    pairs = {}
+    for i,j in close_pairs(sa,sb):
+        pairs.setdefault(((sa[i]//DAY+3)%7,(sb[j]//DAY+3)%7),(sa[i],sb[j]))
+    return pairs
+
+
+def _audit_bound(value, fallback, *, end=False):
+    try:
+        return _utc_bound(value,fallback,end=end), True
+    except (ValueError,OverflowError):
+        return fallback, False
+
+
+def witness(a,ta,aw,b,tb,bw,cfg,*,imported=False):
+    def flights(r,t,w):
+        cur = r.d.current
+        # 03 may round a retained arrival to the nearest five minutes solely to write the row.
+        retained = bool(imported and cur and cur.arr and cur.dep==t.dep and cur.days!=t.days and
+                        t.arr==ut.fmt_hm(ut.round_ts(ut.parse_hhmm(cur.arr)*60,5)//60))
+        hits = r.samples(t,cfg,retained_clock=retained).get(w,{})
+        return sorted((f.clock_dep,f.fid) for _,f in hits.values())
+    x,y = flights(a,ta,aw),flights(b,tb,bw)
+    found = any(x[i][1]!=y[j][1] for i,j in close_pairs([t for t,_ in x],[t for t,_ in y]))
+    return found,len(x),len(y)
+
+
+def check_duplicates(rows,cfg,effective,guards):
+    """I6: audit final schedules, including untouched IDs and independently importable files."""
+    if len(rows)<2:
         return
+    eff = _utc_bound(effective,cfg.season_start_ts)
+    def versions(row):
+        d,cur = row.d,row.d.current
+        stem = csv.stem_for(d)
+        if not stem or csv.skip_reason(stem,d):
+            return [(cur,None,False)] if cur else []
+        if stem in csv.RETIRE_STEMS:
+            return [(cur,csv.file_key(stem,d),False)] if d.needs_review or d.category==C.RETIRE_DEFERRED else []
+        # 03 cannot clear End Date or change Start Date. Both the main and reviewed 03
+        # are independent of 04; pair a pre-03 row with 04, but never with its own post-03 self.
+        target = replace(d.target,start_date=cur.start_date,end_date=cur.end_date) if cur else d.target
+        file = csv.file_key(stem,d)
+        out = [(target,file,True)]
+        if cur and (cur.dep,cur.arr,cur.days)!=(target.dep,target.arr,target.days):
+            out.append((cur,file,False))
+        return out
+    active = [(r,versions(r)) for r in rows]
+    active = [(r,vs) for r,vs in active if vs]
+    if len(active)<2:
+        return
+    def timetable(r,vs):
+        return [(t,file,after,departures(r,t,cfg,eff,departure_only=True)) for t,file,after in vs]
+    for (a,av),(b,bv) in combinations([(r,timetable(r,vs)) for r,vs in active],2):
+        warned = set()
+        for ta,fa,after_a,sa in av:
+            for tb,fb,after_b,sb in bv:
+                if fa and fa==fb and not fa.endswith(csv.REVIEW_SUFFIX) and after_a!=after_b:
+                    continue  # main 03 is one batch; reviewed rows can be accepted individually
+                # Only an optional 03 (or an independently imported 04) can leave its old row in place.
+                if any(file==csv.UPDATE_STEM and not after and not (other and
+                       (other.startswith(csv.CREATE_STEM) or other.endswith(csv.REVIEW_SUFFIX)))
+                       for file,after,other in ((fa,after_a,fb),(fb,after_b,fa))):
+                    continue
+                for (aw,bw),(ad,bd) in sorted(overlaps(sa,sb).items()):
+                    clocks = (aw,ta.dep,ta.arr,bw,tb.dep,tb.arr)
+                    if clocks in warned:
+                        continue
+                    ok,na,nb = witness(a,ta,aw,b,tb,bw,cfg,imported=True)
+                    if ok:
+                        continue
+                    warned.add(clocks)
+                    existing = all(r.d.current and r.d.current.dep==t.dep and w in r.d.current.days
+                                   for r,t,w in ((a,ta,aw),(b,tb,bw)))
+                    cause = "库内原有" if existing else "本批导入"
+                    def label(r,t,wd,stamp,file,after):
+                        rid = "ID "+r.d.vroute_id if r.d.vroute_id else "新增"
+                        choice = f"；{file} {'采纳' if after else '未采纳'}" if file else ""
+                        unknown = [name for name,value in (("Start Date",t.start_date),("End Date",t.end_date))
+                                   if not _audit_bound(value,0)[1]]
+                        bounds = "；"+"、".join(unknown)+" 不明，可能占位" if unknown else ""
+                        return f"{rid} {scope({wd})} {t.dep}–{t.arr}（{ut.ts_utc_str(stamp)} UTC{choice}{bounds}）"
+                    guards.hit("I6",ta.key,f"{cause}：{label(a,ta,aw,ad,fa,after_a)} 与 {label(b,tb,bw,bd,fb,after_b)}"
+                               f" 起飞相距不超过 12 小时；两个时段分别有 {na}、{nb} 次可归属实飞，"
+                               "没有相距不超过 12 小时的两班独立实飞")
+
+
+def settle(rows,cfg,cutoff,effective,guards,line_flights):
+    if not rows:
+        return {}
     eff = _utc_bound(effective,cfg.season_start_ts)
     by_id = {r.d.vroute_id:r for r in rows if r.d.current}
     def reliable(r):
@@ -72,16 +169,12 @@ def settle(rows,cfg,cutoff,effective):
                 cur = r.d.current
                 return not cur or ((t.dep,t.arr)!=(cur.dep,cur.arr) or wd not in cur.days
                                    or bool(cur.end_date and not t.end_date))
-            def support(r,t,wd):
-                return sorted((f.clock_dep,f.fid) for _,f in r.samples(t,cfg).get(wd,{}).values())
             def compare(ta,sa,tb,sb):
-                for aw,bw in {((sa[i]//DAY+3)%7,(sb[j]//DAY+3)%7) for i,j in close_pairs(sa,sb)}:
+                for aw,bw in overlaps(sa,sb):
                     changes = [(r,w) for r,t,w in ((a,ta,aw),(b,tb,bw)) if introduced(r,t,w)]
-                    if changes:
-                        x,y = support(a,ta,aw),support(b,tb,bw)
-                        if not any(x[i][1]!=y[j][1] for i,j in close_pairs([t for t,_ in x],[t for t,_ in y])):
-                            for r,w in changes:
-                                denied.setdefault(r,set()).add(w)
+                    if changes and not witness(a,ta,aw,b,tb,bw,cfg)[0]:
+                        for r,w in changes:
+                            denied.setdefault(r,set()).add(w)
             compare(ta,schedules[a],tb,schedules[b])
             if a.d.current and ta!=a.d.current and (b.d.category in CREATE_CATS or a.d.needs_review or a.absent_days):
                 compare(a.d.current,departures(a,a.d.current,cfg,eff),tb,schedules[b])
@@ -213,6 +306,7 @@ def settle(rows,cfg,cutoff,effective):
     while True:
         while collision_pass():
             pass
+        downgraded = guard_creates(rows,cfg,cutoff,effective,guards,line_flights)
         revoked = False
         for link in transfers[:]:
             src,wd,dst,w,already,added,claims,dates = link
@@ -250,6 +344,27 @@ def settle(rows,cfg,cutoff,effective):
                 if not any(x.code==RC.WEEKDAY_COVERED_ELSEWHERE for x in d.reasons):
                     d.review_flags.remove(str(RC.WEEKDAY_COVERED_ELSEWHERE))
             d.add_reason(RC.SLOT_EVIDENCE_INSUFFICIENT,review=True,why="承接库行未确定保留全部班次")
+        if downgraded:
+            # Recheck even a reduction proposed before settle: only surviving, dated ID
+            # handoffs count. An omitted or downgraded CREATE cannot carry a source weekday.
+            moves = {(src,wd) for src,wd,*_ in transfers}
+            for r in rows:
+                d = r.d
+                if not d.current or d.category not in KEPT or d.slot_evidence["status"]=="moved":
+                    continue
+                shift = _day_shift(d.current.dep,d.target.dep)
+                for wd in sorted(d.current.days):
+                    target_day = (wd+shift)%7
+                    if target_day in d.target.days:
+                        continue
+                    state = d.slot_evidence["days"].get(str(wd),{}).get("s")
+                    if (state=="M" and (r,wd) not in moves) or (state=="D" and not verified_carriers(r,wd)):
+                        if (d.target.dep,d.target.arr)!=(d.current.dep,d.current.arr):
+                            held(r)  # an ID cannot keep its original weekday at a second clock
+                        else:
+                            d.target = replace(d.target,days=d.target.days|{wd})
+                        d.add_reason(RC.SLOT_EVIDENCE_INSUFFICIENT,review=True,why=scope({wd})+"无确定承接，保留原星期")
+                        revoked = True
         if not revoked:
             break
     for src,wd,dst,w,_,added,_,_ in transfers:
@@ -267,3 +382,8 @@ def settle(rows,cfg,cutoff,effective):
                 d.target = replace(d.target,days=keep)
                 d.add_reason(RC.WEEKDAY_DROPPED,review=True,old=sorted(before),new=sorted(keep),
                              weeks=min(sequence(d.slot_evidence,w).count("A") for w in r.absent_days))
+    handoffs = {(src,wd):{dst.d.vroute_id} for src,wd,dst,*_ in transfers}
+    for src,wd in duplicates:
+        for w in (map(int,src.d.slot_evidence["days"]) if wd is None else (wd,)):
+            handoffs[src,w] = verified_carriers(src,w)
+    return handoffs

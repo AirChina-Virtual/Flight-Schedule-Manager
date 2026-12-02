@@ -5,7 +5,7 @@ summary.json schema:
    "plan": {"rows","legs","numbers"}, "fr24": {"rows","latest","last_fetch"},
    "counts": {category: n}, "csv": {file key: n}, "files": [names], "needs_review": n,
    "review_flags": {code: n}, "closure_ok": bool, "closure": {...},
-   "threshold_hits": {...}, "warnings": [...]}
+   "threshold_hits": {...}, "guard": {rule: n} or null, "warnings": [...]}
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ def closure_check(meta: RunMeta, decisions: Sequence[Decision], vamsys: "VamsysS
     stray = sorted(d.vroute_id for d in decisions if d.vroute_id and d.category not in VROUTE_CATEGORIES)
     res: dict[str, Any] = {"decided": len(cnt), "expected": meta.vamsys_commercial_routes, "duplicates": dup,
                            "missing_vroute_id": missing_id, "stray_vroute_id": stray}
-    ok = not dup and not missing_id and len(cnt) == meta.vamsys_commercial_routes
+    ok = not dup and not missing_id and not stray and len(cnt) == meta.vamsys_commercial_routes
     if vamsys is not None:
         com = {r.id for r in vamsys.commercial_routes}
         res["vamsys_revision_now"] = vamsys.revision
@@ -192,6 +192,7 @@ def summarize(meta: RunMeta, decisions: Sequence[Decision], *, csv_counts: dict[
         "closure_ok": bool(closure["ok"]),
         "closure": closure,
         "threshold_hits": dict(meta.threshold_hits),
+        "guard": meta.guard_counts,
         "warnings": warns,
     }
 

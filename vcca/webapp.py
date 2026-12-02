@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import config as C
-from .models import CATEGORY_ZH
+from .models import CATEGORY_ZH, read_run_header
 from .jobs import JobBusy, JobManager, RUN_RE, SEASON_RE
 from .worker import WorkerError, run_task
 
@@ -747,12 +747,19 @@ class App:
                             key=lambda x: x.name, reverse=True):
                 names = os.listdir(p)
                 s = self._summary(p) or {}
+                guard = s.get("guard")
+                if not s and (dec := C.decisions_file(p)):
+                    # Build-only run: don't load thousands of decisions just to list six counts.
+                    try:
+                        guard = read_run_header(dec).guard_counts
+                    except (OSError, EOFError, ValueError, KeyError, TypeError):
+                        pass
                 runs.append({
                     "name": p.name, "has_decisions": C.DECISIONS_GZ in names or C.DECISIONS_JSON in names,
                     "has_report": "report.json.gz" in names or "report.html" in names,
                     "exported": "summary.json" in names, "files": len(names),
                     "csv": csv_import_order(n for n in names if n.endswith(".csv")),
-                    "counts": s.get("counts"), "cat_zh": CATEGORY_ZH,
+                    "counts": s.get("counts"), "cat_zh": CATEGORY_ZH, "guard": guard,
                     "csv_counts": s.get("csv"), "needs_review": s.get("needs_review"),
                     "closure_ok": s.get("closure_ok"), "generated_at": s.get("generated_at"),
                     "exported_at": s.get("exported_at"), "warnings": s.get("warnings") or [],
@@ -789,6 +796,9 @@ class App:
 
         rd = self._run_dir(sdir, run)
         if not C.has_decisions(rd):
+            s = self._summary(rd) or {}
+            if (s.get("guard") or {}).get("I4") and (rd / H.REPORT_FILE).is_file() and (rd / H.DETAIL_FILE).is_file():
+                return rd  # diagnostic report of a build stopped by the closure check
             raise HTTPError(404, "这次运行没有决策文件（decisions.json.gz）")
         if not H.report_files_fresh(rd):
             with self._task_lock(f"report:{sdir.name}/{run}"):
