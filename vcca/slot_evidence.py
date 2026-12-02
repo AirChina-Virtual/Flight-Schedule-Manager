@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from . import util_time as ut
@@ -65,6 +65,7 @@ class Movement:
     arr: int | None
     reg: str
     seen: int | None
+    number: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +167,7 @@ class Coverage:
 
     def check(self, key, occ):
         if self.cutoff is None:
-            return None, None, "cutoff_unknown"
+            return None, None, "cutoff_unknown", "cutoff_unknown"
         day = occ.service
         midnight = day*DAY-self.offset
         start = min(midnight, occ.ref-RADIUS)
@@ -177,16 +178,16 @@ class Coverage:
         fl, spans, reason = self.fleet(day)
         latest = max(tl or 0, fl or 0) or None
         if end > self.cutoff:
-            return latest, None, "window_open"
+            return latest, None, "window_open", "window_open"
         if tok:
-            return latest, "target", None
+            return latest, "target", None, None
         if fl and fl >= self.cutoff-limit*DAY and any(a <= start and b >= end for a,b in spans):
-            return latest, "fleet", None
-        if latest and latest < self.cutoff-limit*DAY:
+            return latest, "fleet", None, None
+        if fl and fl < self.cutoff-limit*DAY:
             reason = "source_stale"
-        elif target and tl:
-            reason = "coverage_insufficient"
-        return latest, None, reason
+        target_reason = ("target_identity_unproven" if not target else "target_history_missing" if tl is None
+                         else "source_stale" if tl < self.cutoff-limit*DAY else "coverage_insufficient")
+        return latest, None, reason, target_reason
 
 
 def _diff(a, b):
@@ -231,6 +232,9 @@ class DayResult:
     proof: str | None = None
     reason: str | None = None
     covered_by: list | None = None
+    target_reason: str | None = None
+    fleet_reason: str | None = None
+    covered: bool = False
 
 
 _UNRESOLVED = {"ambiguous_assignment", "unresolved_flight", "arrival_unknown", "unassigned_service_flight",
@@ -249,6 +253,10 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
     grid, sources, details, days = {}, {}, [], {}
     duplicates, moved_to, move_count = set(), set(), Counter()
     last_fetch = max((r.last or 0 for r in records), default=0)
+    moved = [r for r in records if r.code=="M"]
+    local_modes, local_counts = _banks([r.flight for r in moved],th)
+    for r,mode in zip(moved,local_modes):
+        r.bank = mode  # Only this slot's owned offsets can determine its retime.
     if slot.window.dep is not None and slot.window.arr is not None:
         dd, aa = slot.window.dep, slot.window.arr
         near = [b for b in counts if _diff(b[0], dd) <= th.plan_attach[0] and _diff(b[1], aa) <= th.plan_attach[1]]
@@ -275,6 +283,10 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
             x = {"weekday": wd, "week": wi}
             if r.code == "U":
                 x["reason"] = r.reason
+                if r.target_reason:
+                    x["target_reason"] = r.target_reason
+                if r.fleet_reason:
+                    x["fleet_reason"] = r.fleet_reason
                 if r.flight:
                     x["flight"] = r.flight.fid
             elif r.code == "M":
@@ -318,6 +330,9 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
         days[k] = dict(s=state, acts=len(flights), recent=len(current),
                        last=_date(max(r.flight.dep for r in flights)//DAY) if flights else None,
                        proof=_proof(r.proof for r in used))
+        covered_unknown = sum(r.code=="U" and r.covered for r in values)
+        if covered_unknown:
+            days[k]["covered_unknown"] = covered_unknown
     states = {day["s"] for day in days.values()}
     status = "unknown"
     if "F" in states:
@@ -331,13 +346,22 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
     elif "S" in states and states <= {"S","A"}:
         status = "stopped"
     proof = _proof(day["proof"] for day in days.values()) if status in ("duplicate","stopped","absent") else None
-    result = dict(status=status, bank=_label(bank), bank_acts=counts.get(bank,0), fresh=bool(
+    bank_acts = local_counts.get(bank,0) if status=="moved" else counts.get(bank,0)
+    result = dict(status=status, bank=_label(bank), bank_acts=bank_acts, fresh=bool(
         cutoff and last_fetch and last_fetch >= fresh_after), last_fetch=_date(last_fetch//DAY) if last_fetch else None,
         days=days, proof=proof, week0=_date(monday), weeks=weeks, daily=grid, daily_proof=sources, exceptions=details)
     return result
 
 
-def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *, coverage=None):
+@dataclass
+class Allocation:
+    """Short-lived, exclusive claims for one key; never serialized with the report."""
+    claims: dict = field(default_factory=lambda: defaultdict(list))  # row -> [(service date, Movement)]
+    remaining: list = field(default_factory=list)
+    target_only: dict = field(default_factory=lambda: defaultdict(list))
+
+
+def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *, coverage=None, allocation=None):
     offset = cfg.plan_tz_offset_min*60
     horizon = cutoff or max((f.dep for f in flights), default=0)
     occs, plans = _expand(slots, horizon, offset)
@@ -362,6 +386,9 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
             added, _, used = match(extra, flights, available, cfg.thresholds.plan_attach, in_tolerance_only=True)
             for i,f in added.items():
                 count_target(extra[i].row, _weekday(extra[i].ref//DAY), f)
+                if allocation is not None:
+                    allocation.claims[extra[i].row].append((extra[i].service, flights[f]))
+                    allocation.target_only[extra[i].row].append((extra[i].service, flights[f]))
             available -= used
         group = [i for i,o in enumerate(occs) if slots[o.row].candidate == candidate]
         won, unclear, used = match([occs[i] for i in group], flights, available, cfg.thresholds.plan_attach)
@@ -370,6 +397,11 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
         available -= used
     # An owned flight belongs to its assigned service date, even if it crossed local midnight.
     owners = {f: i for i,f in claims.items()}
+    if allocation is not None:
+        allocation.remaining.extend(flights[f] for f in sorted(available)
+                                    if cfg.season_start_ts <= flights[f].dep < cfg.season_end_ts)
+        for f, i in owners.items():
+            allocation.claims[occs[i].row].append((occs[i].service, flights[f]))
     eligible = [f for f,a in enumerate(flights) if f in owners or cfg.season_start_ts <= a.dep < cfg.season_end_ts]
     assigned, counts = _banks([flights[f] for f in eligible], cfg.thresholds)
     modes = dict(zip(eligible, assigned))
@@ -382,14 +414,14 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
             service = occ.service
             s = slots[occ.row]
             if (s.rid and s.retained and occ.own is not None and flight.arr is not None
-                    and (s.target is None or s.target.on_service_day(service, offset) is not None)):
+                    and (allocation is not None or s.target is None or s.target.on_service_day(service, offset) is not None)):
                 carried[service][f] = {"vroute_id": s.rid, "flight": flight.fid}
         actual_by_day[service].add(f)
     uncertain_days = {occs[i].service for i in ambiguous}
     records = [[] for _ in slots]
     for i, o in enumerate(occs):
         s = slots[o.row]
-        latest, proof, reason = coverage.check(key, o)
+        latest, proof, reason, target_reason = coverage.check(key, o)
         f = claims.get(i)
         if f is not None:
             flight = flights[f]
@@ -422,6 +454,11 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
             r = DayResult(o,"D",latest,proof=proof,covered_by=list(carried[o.service].values()))
         else:
             r = DayResult(o,"U",latest,reason="unassigned_service_flight")
+        r.covered = proof is not None
+        if r.code=="U" and not proof:
+            r.target_reason = target_reason
+            if reason!=r.reason:
+                r.fleet_reason = reason
         records[o.row].append(r)
     result = []
     for i,s in enumerate(slots):

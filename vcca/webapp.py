@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import config as C
+from .models import CATEGORY_ZH
 from .jobs import JobBusy, JobManager, RUN_RE, SEASON_RE
 from .worker import WorkerError, run_task
 
@@ -751,7 +752,8 @@ class App:
                     "has_report": "report.json.gz" in names or "report.html" in names,
                     "exported": "summary.json" in names, "files": len(names),
                     "csv": csv_import_order(n for n in names if n.endswith(".csv")),
-                    "counts": s.get("counts"), "csv_counts": s.get("csv"), "needs_review": s.get("needs_review"),
+                    "counts": s.get("counts"), "cat_zh": CATEGORY_ZH,
+                    "csv_counts": s.get("csv"), "needs_review": s.get("needs_review"),
                     "closure_ok": s.get("closure_ok"), "generated_at": s.get("generated_at"),
                     "exported_at": s.get("exported_at"), "warnings": s.get("warnings") or [],
                 })

@@ -60,6 +60,9 @@ class TestHtml(unittest.TestCase):
         self.assertEqual(len(data["diff"]["added"]), 1)
         self.assertEqual(det[0]["det"]["name"], "</script><b>x</b>")
         self.assertTrue(any(c["code"] == "UPDATE" and c["n"] == 5 for c in data["cats"]))
+        self.assertEqual(data.get("cat_zh"), {c.value: H.CATEGORY_ZH[c] for c in H.DecisionCategory})
+        for row, d in zip(data["rows"], ds):
+            self.assertEqual(list(zip(row["rk"], row["rz"])), [(r.code, RS.reason_text(r)) for r in d.reasons])
         self.assertEqual(data["cal_range"]["start"], meta.season_start)
         self.assertEqual(data["cal_range"]["tol"], S.cfg().thresholds.plan_attach[0])
         self.assertIn("cal", det[0]["ev"])

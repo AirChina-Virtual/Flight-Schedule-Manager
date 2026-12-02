@@ -95,17 +95,17 @@ VROUTE_CATEGORIES: frozenset[DecisionCategory] = frozenset({
 })
 
 CATEGORY_ZH: dict[DecisionCategory, str] = {
-    DecisionCategory.CREATE_PLAN: "新增（计划+FR24）",
-    DecisionCategory.CREATE_EXTRA_SLOT: "新增（计划漏列时段）",
+    DecisionCategory.CREATE_PLAN: "按计划新增",
+    DecisionCategory.CREATE_EXTRA_SLOT: "FR24 发现的计划漏列时段",
     DecisionCategory.CREATE_FR24: "新增（计划外FR24实飞）",
-    DecisionCategory.WATCH_PLAN: "待观察（计划有、FR24未飞）",
+    DecisionCategory.WATCH_PLAN: "计划时段待观察",
     DecisionCategory.UPDATE: "调整",
     DecisionCategory.KEEP: "一致",
     DecisionCategory.KEEP_UNPLANNED: "保留（计划外在飞）",
     DecisionCategory.RETIRE: "停用",
     DecisionCategory.RETIRE_REDUNDANT: "停用（冗余时段）",
     DecisionCategory.RETIRE_DEFERRED: "暂缓停用",
-    DecisionCategory.HOLD: "保持不动（数据盲区）",
+    DecisionCategory.HOLD: "保持原值",
     DecisionCategory.CHARTER: "临时加班/包机",
     DecisionCategory.POSITIONING: "调机/测试",
     DecisionCategory.AIRPORT_ADD: "新增机场",
@@ -203,10 +203,28 @@ class ReasonCode(StrEnum):
     PLAN_FR24_SCHEDULED = "PLAN_FR24_SCHEDULED"
     NOT_RECENT = "NOT_RECENT"
     MIXED_OP_MINORITY = "MIXED_OP_MINORITY"
+    SLOT_DUPLICATE = "SLOT_DUPLICATE"
+    SLOT_MOVED = "SLOT_MOVED"
+    SLOT_ABSENT = "SLOT_ABSENT"
+    SLOT_STOPPED = "SLOT_STOPPED"
+    SLOT_EVIDENCE_INSUFFICIENT = "SLOT_EVIDENCE_INSUFFICIENT"
+    DATA_STALE = "DATA_STALE"
+    WEEKDAY_COVERED_ELSEWHERE = "WEEKDAY_COVERED_ELSEWHERE"
+    FLEET_PROOF_REVIEW = "FLEET_PROOF_REVIEW"
+    SLOT_CONFLICT = "SLOT_CONFLICT"
 
 
 #: Chinese templates for ``describe_reason`` (str.format with Reason.params; missing params render as '?').
 REASON_TEXT: dict[str, str] = {
+    ReasonCode.SLOT_DUPLICATE: "时段重复，承接的库行：{ids}",
+    ReasonCode.SLOT_MOVED: "实飞偏时：{bank}（{action}）",
+    ReasonCode.SLOT_ABSENT: "时段未执行：{scope}",
+    ReasonCode.SLOT_STOPPED: "季中停飞：{scope}",
+    ReasonCode.SLOT_EVIDENCE_INSUFFICIENT: "时段证据不足：{why}",
+    ReasonCode.DATA_STALE: "数据不新，下次优先重抓",
+    ReasonCode.WEEKDAY_COVERED_ELSEWHERE: "{scope}由库行 {ids} 承接",
+    ReasonCode.FLEET_PROOF_REVIEW: "机队证明：{scope}（{proof}）",
+    ReasonCode.SLOT_CONFLICT: "同一服务日缺少两班独立实飞：{scope}",
     ReasonCode.PLAN_FR24_CONFIRMED: "计划+FR24双确认（实飞{acts}班）",
     ReasonCode.PLAN_NOT_FLOWN: "计划有但FR24未飞（{state}）",
     ReasonCode.NO_DATA_REFETCH: "未抓到FR24数据，需补抓",

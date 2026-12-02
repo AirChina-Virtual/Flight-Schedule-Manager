@@ -267,6 +267,8 @@ class TestReadApis(WebTestCase):
         self.assertEqual([r["name"] for r in d["runs"]], [RUN, PREV])
         self.assertEqual(d["runs"][0]["csv"], [CSV_NAME])
         self.assertEqual(d["runs"][0]["counts"], {"UPDATE": 1})
+        for run in d["runs"]:
+            self.assertEqual(run.get("cat_zh", {}).get("CREATE_EXTRA_SLOT"), "FR24 发现的计划漏列时段")
         st, d = self.authed("GET", f"/api/runs/{RUN}", query=f"season={SEASON}")
         self.assertEqual(st, 200)
         self.assertEqual(d["files"][0]["name"], CSV_NAME)

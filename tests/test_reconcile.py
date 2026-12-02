@@ -71,41 +71,38 @@ class FixtureWorldTest(unittest.TestCase):
         self.assertEqual(len(slots), 1)
         self.assertEqual((slots[0].dep, slots[0].days), ("02:55", frozenset(ALL)))   # dominant sub-slot (Mon-Sat)
         d = self.by_vid["11507810"]
-        self.assertEqual(d.category, C.KEEP)
+        self.assertEqual((d.category, d.target, d.changes), (C.HOLD, d.current, []))  # archived sample, no fresh receipt
         self.assertIn(RC.MICRO_SPLIT_MERGED, {r.code for r in d.reasons})
 
     def test_cca754_single_day_promotion(self):
         d = self.by_vid["11695316"]
-        self.assertIn(d.category, (C.KEEP, C.UPDATE))
+        self.assertEqual(d.category, C.HOLD)
         self.assertEqual(d.target.days, frozenset(ALL))
         self.assertIn(RC.SINGLE_DAY_PROMOTED, {r.code for r in d.reasons})
         self.assertGreaterEqual(self.res.threshold_hits["single_day_promote_acts"], 1)
 
     def test_cao3155_retime_supersede(self):
-        self.assertEqual(self.by_vid["14432894"].category, C.KEEP)
+        self.assertEqual(self.by_vid["14432894"].category, C.HOLD)
         self.assertIn(RC.BANK_SUPERSEDED, {r.code for r in self.by_vid["14432894"].reasons})
         old = self.by_vid["11508597"]
-        self.assertEqual(old.category, C.RETIRE_REDUNDANT)
-        self.assertEqual([c.field for c in old.changes], ["end_date"])
+        self.assertEqual((old.category, old.changes), (C.HOLD, []))  # a superseded bank isn't coverage
 
     def test_cao3155_rotation_gap_leg(self):
         ds = [d for d in self.res.decisions if d.target.key == ("CAO", "CAO3155", "ESSA", "EBLG")]
-        self.assertTrue(ds and all(d.category == C.CREATE_FR24 for d in ds))
+        self.assertTrue(ds and all(d.category == C.CHARTER and d.csv_file is None for d in ds))
         self.assertTrue(all(RC.ROTATION_GAP_LEG in {r.code for r in d.reasons} for d in ds))
-        days = [d.target.days for d in ds]
-        self.assertEqual(sum(len(x) for x in days), len(frozenset().union(*days)))      # each weekday in one bank
-        by_dep = {d.target.dep: d.target.days for d in ds}
-        self.assertEqual(by_dep.get("07:25"), frozenset({2}))
+        self.assertTrue(any(d.evidence.dates for d in ds))
 
     def test_cao1006_numberless_rows_used(self):
         ds = [d for d in self.res.decisions if d.target.key == ("CAO", "CAO1006", "LEMD", "ZSPD")]
         self.assertTrue(ds)
-        self.assertTrue(all(d.category == C.CREATE_PLAN for d in ds))
-        self.assertEqual(sorted(d.target.dep for d in ds), ["16:55", "17:40"])
+        self.assertTrue(all(d.csv_file is None for d in ds))
+        self.assertTrue(any(v["acts"] for d in ds for v in d.slot_evidence["days"].values()))
+        self.assertFalse(any(d.slot_evidence["fresh"] for d in ds))
 
     def test_zsja_alias_route_matched(self):
         self.assertEqual(self.by_vid["11508930"].target.dest, "ZSGS")
-        self.assertEqual(self.by_vid["11508930"].category, C.KEEP)
+        self.assertEqual(self.by_vid["11508930"].category, C.HOLD)
 
     def test_closure_and_idempotency(self):
         self.assertEqual(R.check_closure(self.res.decisions, self.inp.vamsys), [])
@@ -128,7 +125,7 @@ class TableATest(unittest.TestCase):
         self.assertTrue(c.target.fleet_ids)
         wt = w.key("CCA102")[0]
         self.assertEqual(wt.category, C.WATCH_PLAN)
-        self.assertIn(RC.PLAN_NOT_FLOWN, w.codes(wt))
+        self.assertIn(RC.SLOT_EVIDENCE_INSUFFICIENT, w.codes(wt))
 
     def test_update_keep_redundant_bankmatch_extra(self):
         fl = rec_fleets()
@@ -147,10 +144,9 @@ class TableATest(unittest.TestCase):
         w = World(legs=legs, routes=routes, rows=rows)
         self.assertEqual(w.vid(1).category, C.KEEP)
         self.assertEqual((w.vid(1).target.dep, w.vid(1).target.arr), ("08:10", "10:10"))
-        self.assertIn(w.vid(2).category, (C.UPDATE, C.KEEP))
+        self.assertEqual(w.vid(2).category, C.KEEP_UNPLANNED)
         self.assertIn(RC.VAMSYS_MATCHES_BANK, w.codes(w.vid(2)))
-        self.assertEqual(w.vid(3).category, C.RETIRE_REDUNDANT)
-        self.assertEqual(w.vid(3).target.end_date, w.res.meta.effective_time)
+        self.assertEqual((w.vid(3).category, w.vid(3).changes), (C.HOLD, []))
         u = w.vid(4)
         self.assertEqual(u.category, C.UPDATE)
         self.assertEqual([c.field for c in u.changes], ["fleet_ids"])
@@ -160,29 +156,28 @@ class TableATest(unittest.TestCase):
         self.assertEqual(w.key("CCA103", C.CREATE_EXTRA_SLOT), [])
         self.assertEqual(w.closure(), [])
         self.assertEqual(w.idem(), {})
-        # one VAMSYS route for two flown plan slots -> CREATE_EXTRA_SLOT for the unpaired one
+        # A second planned time without an ID is a plan create, not an FR24-discovered extra.
         w2 = World(legs=legs[:2], routes=routes[:1], rows=rows[:-len(X.series("CA104", "CCA104", "ZBAA", "ZSSS",
                                                                                "06:00", MWF))])
-        extra = w2.key("CCA103", C.CREATE_EXTRA_SLOT)
+        extra = w2.key("CCA103", C.CREATE_PLAN)
         self.assertEqual([(d.target.dep, d.target.days) for d in extra], [("16:00", frozenset({1, 3}))])
         self.assertEqual(w2.idem(), {})
 
-    def test_retire_deferred(self):
+    def test_preseason_actual_is_not_a_reason_to_retire_a_planned_unknown(self):
         w = World(legs=[X.leg("CCA105", "ZBAA", "ZSSS", "08:00", "10:00", MWF)],
                   routes=[X.vroute(5, "CCA105", "ZBAA", "ZSSS", "08:00", "10:00", MWF)],
                   rows=X.series("CA105", "CCA105", "ZBAA", "ZSSS", "08:00", MWF, start=(2026, 9, 1), end=(2026, 10, 20)))
         d = w.vid(5)
-        self.assertEqual(d.category, C.RETIRE_DEFERRED)
-        self.assertIn(RC.DEFERRED_PLAN_NOT_FLOWN, w.codes(d))
+        self.assertEqual((d.category, d.changes, d.target), (C.HOLD, [], d.current))
+        self.assertIn(RC.SLOT_EVIDENCE_INSUFFICIENT, w.codes(d))
 
     def test_carrier_change_matched_via_old_operator(self):
         w = World(legs=[X.leg("CCA106", "ZBAA", "ZSSS", "08:00", "10:00", MWF)],
                   routes=[X.vroute(6, "CCA106", "ZBAA", "ZSSS", "08:00", "10:00", MWF, fleets=("26718",))],
                   rows=X.series("CA106", "BJN106", "ZBAA", "ZSSS", "08:00", MWF, ac="B738"))
         d = w.vid(6)
-        self.assertEqual(d.category, C.UPDATE)
-        self.assertEqual((d.target.callsign, d.target.number), ("BJN106", "CA106"))
-        self.assertEqual({c.field for c in d.changes}, {"callsign"})
+        self.assertEqual((d.category, d.target.callsign, d.changes), (C.HOLD, "CCA106", []))
+        self.assertIn({"field":"callsign","old":"CCA106","new":"BJN106"}, d.details["suppressed_changes"])
         self.assertTrue({RC.CARRIER_CHANGED, RC.MATCHED_VIA_OLD_OPERATOR} <= w.codes(d))
         self.assertEqual(w.idem(), {})
 
@@ -202,14 +197,14 @@ class TableATest(unittest.TestCase):
         self.assertIn(RC.MICRO_SPLIT_MERGED, w.codes(d7[0]))
         d8 = w.key("CCA108")[0]
         self.assertEqual(d8.target.days, frozenset({0, 1, 2, 4}))
-        self.assertTrue({RC.WEEKDAY_ADDED, RC.WEEKDAY_DROPPED} <= w.codes(d8))
-        self.assertTrue(d8.needs_review)
-        self.assertIn(str(RC.WEEKDAY_DROPPED), d8.review_flags)
-        d9 = w.key("CCA109")[0]
-        self.assertEqual(d9.target.dep, "13:00")
-        self.assertIn(RC.TIME_CALIBRATED, w.codes(d9))
+        self.assertEqual(d8.category, C.CREATE_PLAN)  # no ID, so Saturday was never an import-field deletion
+        self.assertNotIn(RC.WEEKDAY_DROPPED, w.codes(d8))
+        old, = w.key("CCA109", C.WATCH_PLAN)
+        d9, = w.key("CCA109", C.CREATE_EXTRA_SLOT)
+        self.assertEqual((old.target.dep, d9.target.dep), ("12:00", "13:05"))
+        self.assertIn(RC.TIME_CALIBRATED, w.codes(old))
         hits = w.res.threshold_hits
-        for k in ("time_override_min_acts", "weekday_add_min_weeks", "weekday_drop_min_weeks", "plan_attach"):
+        for k in ("time_override_min_acts", "weekday_add_min_weeks", "create_min_acts", "plan_attach"):
             self.assertGreaterEqual(hits[k], 1, k)
 
     def test_single_day_rows(self):
@@ -221,8 +216,8 @@ class TableATest(unittest.TestCase):
                 + X.series("CA111", "CCA111", "ZBAA", "ZSSS", "09:00", {6}, end=(2026, 11, 8))   # 2 acts
                 + X.series("CA112", "CCA112", "ZBAA", "ZSSS", "10:00", MWF))
         w = World(legs=legs, rows=rows)
-        p = w.key("CCA110")[0]
-        self.assertEqual((p.category, p.target.days), (C.CREATE_PLAN, frozenset({1, 3})))
+        p, = w.key("CCA110", C.WATCH_PLAN)  # the single-day plan itself has expired
+        self.assertEqual(w.key("CCA110", C.CREATE_EXTRA_SLOT)[0].target.days, {1,3})
         self.assertIn(RC.SINGLE_DAY_PROMOTED, w.codes(p))
         ig = w.key("CCA111")[0]
         self.assertEqual(ig.category, C.WATCH_PLAN)
@@ -236,7 +231,7 @@ class TableATest(unittest.TestCase):
         w = World(legs=legs, rows=X.series("CA113", "CCA113", "ZBAA", "ZSSS", "08:00", MWF))
         cats = sorted((d.category, d.target.dep) for d in w.key("CCA113"))
         self.assertEqual(cats, [(C.CREATE_PLAN, "08:00"), (C.WATCH_PLAN, "18:00")])
-        self.assertIn(RC.PLAN_SLOT_NOT_FLOWN, w.codes([d for d in w.key("CCA113") if d.target.dep == "18:00"][0]))
+        self.assertIn(RC.SLOT_EVIDENCE_INSUFFICIENT, w.codes([d for d in w.key("CCA113") if d.target.dep == "18:00"][0]))
 
     def test_extra_slot_weekday_dedup_vs_double_operation(self):
         legs = [X.leg("CCA114", "ZBAA", "ZSSS", "08:00", "10:00", MWF)]
@@ -245,19 +240,18 @@ class TableATest(unittest.TestCase):
                  + X.series("CA114", "CCA114", "ZBAA", "ZSSS", "15:00", {4}, start=(2026, 11, 9)))   # Fri drifts late
         w = World(legs=legs, rows=drift)
         self.assertEqual([(d.category, d.target.days) for d in w.key("CCA114")], [(C.CREATE_PLAN, frozenset(MWF))])
-        self.assertGreaterEqual(w.res.threshold_hits["extra_slot_weekday_dedup"], 1)
         # a weekday that consistently flies at another time moves to its own slot (dropped here, review)
         moved = X.series("CA116", "CCA116", "ZBAA", "ZSSS", "08:00", {0, 2}) + X.series(
             "CA116", "CCA116", "ZBAA", "ZSSS", "15:00", {4})
         w3 = World(legs=[X.leg("CCA116", "ZBAA", "ZSSS", "08:00", "10:00", MWF)], rows=moved)
         self.assertEqual(sorted((d.target.dep, d.target.days) for d in w3.key("CCA116")),
-                         [("08:00", frozenset({0, 2})), ("15:00", frozenset({4}))])
+                         [("08:00", frozenset({0, 2})), ("15:05", frozenset({4}))])
         legs2 = [X.leg("CCA115", "ZBAA", "ZSSS", "08:00", "10:00", MWF)]
         double = X.series("CA115", "CCA115", "ZBAA", "ZSSS", "08:00", MWF) + X.series(
             "CA115", "CCA115", "ZBAA", "ZSSS", "15:00", {4})           # Fri twice a day
         w2 = World(legs=legs2, rows=double)
         self.assertEqual(sorted((d.category, d.target.dep, d.target.days) for d in w2.key("CCA115")),
-                         [(C.CREATE_PLAN, "08:00", frozenset(MWF)), (C.CREATE_PLAN, "15:00", frozenset({4}))])
+                         [(C.CREATE_EXTRA_SLOT, "15:05", frozenset({4})), (C.CREATE_PLAN, "08:00", frozenset(MWF))])
         self.assertTrue([d for d in w2.key("CCA115") if d.details.get("fr24_extra_slot")])
 
 
@@ -274,7 +268,9 @@ class TableBTest(unittest.TestCase):
         self.assertEqual(w.vid(201).category, C.KEEP_UNPLANNED)
         u = w.vid(202)
         self.assertEqual(u.category, C.UPDATE)
-        self.assertEqual((u.target.dep, u.target.days), ("09:00", frozenset(MWF)))
+        # The Friday addition is supported. The actuals are still F at 09:30, so they do not prove a retime.
+        self.assertEqual((u.target.dep, u.target.days), ("09:30", frozenset(MWF)))
+        self.assertNotIn("dep", [c.field for c in u.changes])
         self.assertIn(RC.UNPLANNED_ACTIVE, w.codes(u))
         self.assertEqual(w.idem(), {})
 
@@ -289,8 +285,8 @@ class TableBTest(unittest.TestCase):
         self.assertIn(RC.HOLD_ROTATION_GAP_BLIND, w.codes(h))
         n = w.vid(205)
         self.assertEqual(n.category, C.HOLD)
-        self.assertIn(RC.NO_DATA_REFETCH, w.codes(n))
-        self.assertTrue(n.needs_review)
+        self.assertIn(RC.DATA_STALE, w.codes(n))
+        self.assertFalse(n.needs_review)
 
     def test_retire_reasons(self):
         pre = dict(start=(2026, 9, 1), end=(2026, 10, 20))
@@ -301,13 +297,14 @@ class TableBTest(unittest.TestCase):
                            end=(2026, 10, 31), actual=False, status="unknown"))                    # stale sched
         routes = [X.vroute(rid, f"CCA{rid}", "ZBAA", "ZSSS", "08:00", "10:00", MWF) for rid in range(211, 216)]
         w = World(routes=routes, rows=rows, fetched={"CA214"})
-        exp = {211: RC.RETIRE_CARRIER_CHANGED, 212: RC.RETIRE_ROUTE_CHANGED, 213: RC.RETIRE_STOPPED_PRE_SEASON,
-               214: RC.RETIRE_NEVER_FLOWN, 215: RC.RETIRE_STALE_SCHED}
+        exp = {211: RC.RETIRE_CARRIER_CHANGED, 212: RC.RETIRE_ROUTE_CHANGED}
         for rid, code in exp.items():
             d = w.vid(rid)
             self.assertEqual(d.category, C.RETIRE, rid)
             self.assertIn(code, w.codes(d), rid)
             self.assertEqual(d.changes[0].field, "end_date")
+        for rid in (213,214,215):  # no successful history covering the claimed absence
+            self.assertEqual((w.vid(rid).category, w.vid(rid).changes), (C.HOLD, []))
         self.assertEqual(w.closure(), [])
         self.assertEqual(w.idem(), {})
 
@@ -329,11 +326,12 @@ class TableCDTest(unittest.TestCase):
         rows = (X.series("CA301", "CCA301", "ZBAA", "ZSSS", "08:00", MWF)
                 + [X.row("CA302", "CCA302", "ZBAA", "ZSSS", X.ts(2026, 11, 5, 8)),
                    X.row("CA302", "CCA302", "ZBAA", "ZSSS", X.ts(2026, 11, 12, 8))]          # 2 acts
-                + X.series("CA303", "CCA303", "ZBAA", "ZSSS", "08:00", MWF, start=(2026, 11, 16), end=(2026, 11, 21))
+                + X.series("CA303", "CCA303", "ZBAA", "ZSSS", "08:00", MWF, start=(2026, 11, 16), end=(2026, 11, 21),
+                           reg="B-0303")  # flew alongside CA301; an independent aircraft
                 + [X.row(None, "CCA123R", "ZBAA", "ZBAD", X.ts(2026, 11, 5, 8), source="reg:B-1")])
         w = World(rows=rows)
         c = w.key("CCA301")[0]
-        self.assertEqual((c.category, c.target.days, c.target.dep), (C.CREATE_FR24, frozenset(MWF), "08:00"))
+        self.assertEqual((c.category, c.target.days, c.target.dep), (C.CREATE_FR24, frozenset(MWF), "08:05"))
         self.assertIn(RC.FR24_ONLY_ROUTE, w.codes(c))
         self.assertEqual(w.key("CCA302")[0].category, C.CHARTER)
         self.assertEqual(len(w.key("CCA302")[0].evidence.dates), 2)
@@ -342,14 +340,14 @@ class TableCDTest(unittest.TestCase):
         self.assertGreaterEqual(w.res.threshold_hits["fr24_add_min_acts/min_weeks"], 2)
         self.assertEqual(w.idem(), {})
 
-    def test_rotation_gap_one_flight_creates(self):
+    def test_rotation_gap_one_flight_is_reported_without_a_create(self):
         legs = [X.leg("CAO305", "ZSPD", "ESSA", "18:00", "06:00", {1}, op="CAO"),
                 X.leg("CAO306", "EBLG", "ZSPD", "12:00", "22:00", {2}, op="CAO")]
         r = X.row(None, "CAO305", "ESSA", "EBLG", X.ts(2026, 11, 18, 7, 30), ac="B77L", airline="CAO",
                   source="reg:B-2091")
         w = World(legs=legs, rows=[r], fetched={"CA305", "CA306"})
         d = [x for x in w.key("CAO305") if x.target.orig == "ESSA"][0]
-        self.assertEqual(d.category, C.CREATE_FR24)
+        self.assertEqual((d.category,d.csv_file), (C.CHARTER,None))
         self.assertIn(RC.ROTATION_GAP_LEG, w.codes(d))
         self.assertEqual(d.target.fleet_ids, tuple(sorted(cfg().fleet_rules.fixed_fleets["CAO"])))
         self.assertEqual(d.target.cost_index, 150)
@@ -400,8 +398,7 @@ class TableETest(unittest.TestCase):
         self.assertEqual((u.category, [c.field for c in u.changes], u.target.end_date), (C.UPDATE, ["end_date"], ""))
         self.assertIn(str(RC.END_DATE_CLEARED), u.review_flags)
         r = w.vid(502)
-        self.assertEqual((r.category, r.changes), (C.RETIRE, []))
-        self.assertIn(RC.ALREADY_RETIRING, w.codes(r))
+        self.assertEqual((r.category, r.changes, r.target.end_date), (C.HOLD, [], r.current.end_date))
         self.assertEqual(R.effective_changes([r]), {})
         self.assertEqual(w.idem(), {})
 
@@ -412,8 +409,9 @@ class TableETest(unittest.TestCase):
         routes = [X.vroute(503, "CCA503", "ZBAA", "ZSSS", "08:00", "10:00", MWF, fleets=fl, end_date="2026-11-20 16:00:00"),
                   X.vroute(504, "CCA503", "ZBAA", "ZSSS", "08:30", "10:30", MWF, fleets=fl)]
         w = World(legs=legs, routes=routes, rows=rows)
-        self.assertEqual(w.vid(504).category, C.UPDATE)                 # live route takes the slot
-        self.assertEqual(w.vid(503).category, C.RETIRE_REDUNDANT)
+        self.assertEqual(w.vid(504).group_key, legs[0].raw_key)         # live route takes the plan slot
+        self.assertIsNone(w.vid(503).group_key)
+        self.assertEqual(w.vid(503).category, C.HOLD)
         self.assertEqual(w.vid(503).changes, [])
 
     def test_closure_errors_detected(self):
@@ -432,9 +430,9 @@ class TableETest(unittest.TestCase):
         routes = R.apply_decisions(w.inp.vamsys.routes, w.ds)
         new = [r for r in routes if r.id.startswith("new:")]
         self.assertEqual([(r.callsign, r.dep, r.days) for r in new], [("CCA701", "08:00", frozenset(MWF))])
-        self.assertTrue([r for r in routes if r.id == "702"][0].end_date)
+        self.assertFalse([r for r in routes if r.id == "702"][0].end_date)
         ts = {t.query: t for t in w.res.target_states}
-        self.assertEqual(str(ts["CA702"].priority), "P1")
+        self.assertEqual(str(ts["CA702"].priority), "P0")
         self.assertEqual(str(ts["CA9999"].priority), "P2")
 
 
@@ -447,7 +445,8 @@ class ReviewFixesTest(unittest.TestCase):
         # planned CCD901 flies daily (recent); CCA901 flew 3x over 2 weeks a while ago -> report only
         legs = [X.leg("CCD901", "ZBAA", "ZSSS", "08:00", "10:00", ALL, fd2="738")]
         rows = (X.series("CA901", "CCD901", "ZBAA", "ZSSS", "08:00", ALL, ac="B738")
-                + X.series("CA901", "CCA901", "ZBAA", "ZSSS", "08:00", {0}, start=(2026, 10, 26), end=(2026, 11, 9)))
+                + X.series("CA901", "CCA901", "ZBAA", "ZSSS", "08:00", {0}, start=(2026, 10, 26), end=(2026, 11, 9),
+                           reg="B-OLD"))
         w = World(legs=legs, rows=rows)
         m = w.key("CCA901")
         self.assertEqual([d.category for d in m], [C.CHARTER])
@@ -496,11 +495,13 @@ class ReviewFixesTest(unittest.TestCase):
             rows += X.series("CA906", "CCA906", "ZBAA", "ZSSS", "08:00", days,
                              start=(2026, 10, 26 + 7 * wk) if 26 + 7 * wk <= 31 else (2026, 11, 26 + 7 * wk - 31),
                              end=(2026, 11, 1 + 7 * wk) if 1 + 7 * wk <= 30 else (2026, 12, 1 + 7 * wk - 30))
-        w = World(legs=[X.leg("CCA906", "ZBAA", "ZSSS", "08:00", "10:00", ALL)], rows=rows)
+        w = World(legs=[X.leg("CCA906", "ZBAA", "ZSSS", "08:00", "10:00", ALL)],
+                  routes=[X.vroute(906, "CCA906", "ZBAA", "ZSSS", "08:00", "10:00", ALL, fleets=rec_fleets())],
+                  rows=rows)
         d = w.key("CCA906")[0]
         self.assertEqual(d.target.days, frozenset(ALL))
         self.assertFalse(d.needs_review)
-        self.assertGreaterEqual(w.res.threshold_hits["weekday_drop_min_coverage(kept)"], 1)
+        self.assertEqual(d.slot_evidence["days"]["6"]["s"], "U")
         self.assertEqual(w.res.meta.thresholds["weekday_drop_min_coverage"], 0.75)
 
     def test_weekday_occurrences_ignore_partial_weeks(self):
@@ -517,7 +518,8 @@ class ReviewFixesTest(unittest.TestCase):
         w = World(legs=legs, routes=[X.vroute(907, "CCA907", "ZBAA", "ZSSS", "08:00", "10:00", MWF, fleets=fl)],
                   rows=rows)
         codes = w.codes(w.vid(907))
-        self.assertIn(RC.PLAN_FR24_SCHEDULED, codes)
+        self.assertIn(RC.SLOT_EVIDENCE_INSUFFICIENT, codes)
+        self.assertEqual(w.vid(907).category, C.HOLD)
         self.assertNotIn(RC.PLAN_FR24_CONFIRMED, codes)
 
     def test_report_only_rows_have_no_review(self):
@@ -564,9 +566,9 @@ class FreshDataFixesTest(unittest.TestCase):
         rows = (X.series("CA912", "CCA912", "ZBAA", "ZSSS", "09:00", MWF)
                 + X.series("CA912", "CCA912", "ZBAA", "ZSSS", "09:00", {1, 3, 5}, actual=False))
         w = World(legs=legs, rows=rows)
-        d = w.key("CCA912")[0]
-        self.assertEqual(d.target.days, frozenset(MWF))
-        self.assertTrue({RC.WEEKDAY_ADDED, RC.WEEKDAY_DROPPED} <= w.codes(d))
+        old, = w.key("CCA912", C.WATCH_PLAN)
+        d, = w.key("CCA912", C.CREATE_EXTRA_SLOT)
+        self.assertEqual((old.target.days, d.target.days), ({1,3,5}, frozenset(MWF)))
 
     def test_one_off_aircraft_does_not_flip_body_tier(self):
         legs = [X.leg("CCA913", "ZBAA", "ZSSS", "08:00", "10:00", ALL, fd2="")]

@@ -156,6 +156,11 @@ class PlanFetchTest(unittest.TestCase):
         fp = FF.plan_fetch(self.cfg, ts, now=NOW, last_deep_scan_at=NOW, cao_regs=["B-F"])
         self.assertEqual(sorted(i.query for i in fp.items if i.kind == TargetKind.REG), ["B-F", "B-N"])
 
+    def test_slot_staleness_is_due_now_without_reporting_a_failed_fetch(self):
+        t = TargetState("CA1457", TargetKind.FLIGHT, Priority.P0, NOW-3600, reason="DATA_STALE,HOLD")
+        item, = FF.plan_fetch(self.cfg,[t],now=NOW).items
+        self.assertEqual((item.query,item.priority,item.reason),("CA1457",Priority.P0,"data_stale"))
+
     def test_explicit_and_search(self):
         ts = [TargetState("CA1109", TargetKind.FLIGHT, Priority.P0), TargetState("CA1110", TargetKind.FLIGHT)]
         fp = FF.plan_fetch(self.cfg, ts, now=NOW, flights=["ca1", "CA1"], regs=["b-1"], boards=["zbaa"], search=True)

@@ -252,6 +252,7 @@ class Thresholds:
     never_flown_lookback_days: int = 365
     rotation_gap_add_min_acts: int = 1
     absent_min_weeks: int = 3
+    create_min_acts: int = 2
     fresh_max_days: int = 8
 
     def as_dict(self) -> dict[str, Any]:

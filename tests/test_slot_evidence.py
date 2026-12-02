@@ -83,6 +83,20 @@ class SlotEvidence(unittest.TestCase):
         e, = self.calc([self.row("08:05",{3})], visits={ts("2026-11-11")//DAY: {"B-LEASE"}})
         self.assertEqual(e["daily"]["3"],"UUU.")
 
+    def test_both_failed_proofs_explain_the_same_day(self):
+        for failure in ("target_identity_unproven","coverage_insufficient","source_stale"):
+            if failure != "target_identity_unproven":
+                self.target(["2026-11-05"],start=ts("2026-11-06"),fetched=T if failure=="coverage_insufficient" else START)
+            e, = self.calc([self.row("08:05",{3})])
+            x = next(x for x in e["exceptions"] if x["week"]==0)
+            self.assertEqual((x.get("reason"),x.get("target_reason")),("no_complete_fleet_snapshot",failure))
+
+    def test_unresolved_flight_still_explains_why_neither_proof_applied(self):
+        e, = self.calc([self.row("08:05",{3})],unsure=[ts("2026-11-05","08:05")])
+        x = next(x for x in e["exceptions"] if x["week"]==0)
+        self.assertEqual((x["reason"],x.get("target_reason"),x.get("fleet_reason")),
+                         ("unresolved_flight","target_identity_unproven","no_complete_fleet_snapshot"))
+
     def test_saved_mixed_and_all_flown_columns_decode_by_week(self):
         self.fleet()
         self.target(["2026-11-05","2026-11-12"])

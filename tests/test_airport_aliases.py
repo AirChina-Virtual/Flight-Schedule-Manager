@@ -12,6 +12,7 @@ sys.path.insert(0, str(S.WORK_DIR / "tests/fixtures/reconcile"))
 import vcca_synth as W
 from vcca import caac, config, export_csv, export_html, reconcile, status
 from vcca.airport_aliases import resolve
+from vcca.fr24_client import FetchResult
 from vcca.fr24_store import FR24Store
 from vcca.models import PlanData
 
@@ -96,8 +97,10 @@ class AirportAliases(unittest.TestCase):
                 # The catalogue supplies ZCAT for IATA-only rows; a normal history page supplies ZOLD/AAA.
                 st.upsert_airport_info("ZCAT", "AAA", "")
                 for n, code, iata in [("1001", None, "AAA"), ("1002", "ZOLD", "AAA"), ("1003", "ZAMB", "BBB")]:
-                    rows = W.series("CA" + n, "CCA" + n, code, "ZBAA", "02:00", {0})
-                    st.upsert_rows([dict(r, origin_iata=iata) for r in rows], source="flight:CA" + n, seen_at=W.NOW)
+                    rows = [dict(r, origin_iata=iata) for r in W.series(
+                        "CA"+n, "CCA"+n, code, "ZBAA", "02:00", {0}, reg="B-"+n)]
+                    page = FetchResult("CA"+n, "flight", 200, rows, fetched_at=W.NOW)
+                    st.upsert_rows(rows, source="flight:CA"+n, seen_at=W.NOW, fetch_result=page)
             pd = PlanData([], [], {})
             with patch.object(caac, "load_plan", return_value=pd), patch("vcca.vamsys.load_vamsys", return_value=vam), \
                  patch.object(config, "load_config", return_value=cfg):
@@ -131,8 +134,9 @@ class AirportAliases(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = dataclasses.replace(self.cfg, cache_dir=Path(td), manual_airport_alias=aliases, airport_alias=aliases)
             with FR24Store.open(cfg) as st:
-                st.upsert_rows([W.row(None, "CAO305", "ZOLD", "ZRET", W.ts(2026, 11, 18, 7), ac="B77L")],
-                               source="reg:B-0001", seen_at=W.NOW)
+                rows = W.series(None, "CAO305", "ZOLD", "ZRET", "07:00", {2}, ac="B77L")
+                page = FetchResult("B-0001","reg",200,rows,fetched_at=W.NOW)
+                st.upsert_rows(rows,source="reg:B-0001",seen_at=W.NOW,fetch_result=page)
             with patch.object(caac, "load_plan", return_value=PlanData([], legs, {})), \
                  patch("vcca.vamsys.load_vamsys", return_value=vam):
                 inp = reconcile.load_inputs(cfg, log=lambda _: None)

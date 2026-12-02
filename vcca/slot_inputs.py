@@ -16,6 +16,8 @@ class Facts:
     history: History = field(default_factory=History)
     cutoff: int | None = None
     flights: dict = field(default_factory=lambda: defaultdict(list))
+    pre_last: dict = field(default_factory=dict)  # last trustworthy pre-season movement by key
+    pre_number: dict = field(default_factory=dict)  # (published number, route key) -> last departure
     visits: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     # Each uncertain flight is indexed by (callsign or number, possible endpoints). Missing
     # fields are wildcards, not a reason to silently lose the flight under a repaired legacy key.
@@ -99,7 +101,8 @@ def collect_facts(cfg, rows, i2i, history):
         fid = str(r.get("id") or f"{operating}:{orig}:{dest}:{dep}:{reg}")
         arr = _int(rec.arr if rec else r.get("real_arr"))
         arr = arr if arr and arr >= dep else None
-        flight = Movement(fid, dep, arr, reg, history.positive_at(r))
+        number = upper(rec.number if rec else num)
+        flight = Movement(fid, dep, arr, reg, history.positive_at(r), reg_pool.setdefault(number, number))
         token = (reg, dep, orig, dest) if reg else (fid,)
         token = ids.setdefault(fid, token)
         if token in physical:
@@ -110,10 +113,36 @@ def collect_facts(cfg, rows, i2i, history):
                 conflicts.add(token)  # neither record is authoritative
             else:
                 physical[token] = (key, Movement(old.fid, dep, arr or old.arr, reg or old.reg,
-                                                  max(old.seen or 0, flight.seen or 0) or None))
+                                                  max(old.seen or 0, flight.seen or 0) or None,
+                                                  old.number or flight.number))
         else:
             physical[token] = key, flight
     del ids
+    # Some board/history copies have a different FR24 ID but omit the registration.
+    # Index only those sparse cases. Never collapse two distinct known aircraft.
+    missing = defaultdict(list)
+    for token,(key,f) in physical.items():
+        if not f.reg and token not in conflicts:
+            missing[key,f.dep].append(token)
+    if missing:
+        registered = defaultdict(list)
+        for token,(key,f) in physical.items():
+            if f.reg and (key,f.dep) in missing and token not in conflicts:
+                registered[key,f.dep].append(token)
+        for point,tokens in missing.items():
+            known = list(registered.get(point,()))
+            for token in tokens:
+                key,f = physical[token]
+                matches = [k for k in known if f.arr is None or physical[k][1].arr in (None,f.arr)]
+                if not matches:
+                    known.append(token)
+                    continue
+                if len(matches)==1:
+                    k, old = matches[0], physical[matches[0]][1]
+                    physical[k] = key,replace(old,arr=old.arr or f.arr,seen=max(old.seen or 0,f.seen or 0) or None)
+                else:
+                    pending({key[1]},key[2],key[3],f.dep)
+                del physical[token]
     for token, (key, f) in physical.items():
         if token in conflicts:
             continue
@@ -122,6 +151,11 @@ def collect_facts(cfg, rows, i2i, history):
             facts.visits[key[0]][(f.dep+cfg.plan_tz_offset_min*60)//DAY].add(f.reg)
         if season[0]-DAY <= f.dep:
             facts.flights[key].append(f)
+        if f.dep < season[0]:
+            facts.pre_last[key] = max(f.dep, facts.pre_last.get(key, 0))
+            if f.number:
+                nk = (f.number,key)
+                facts.pre_number[nk] = max(f.dep, facts.pre_number.get(nk,0))
     sources = {cs: ("flight:"+num,) for cs,num in numbers.items()
                if cs.startswith(ops) and num == cfg.callsign_to_number(cs)}
     # Matching only needs coverage from here on, not the per-FR24-ID receipt index.

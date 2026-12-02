@@ -11,28 +11,8 @@ Flow of ``build`` (CLI ``vcca_plan.py build``):
       -> check_closure (abort on error) -> models.dump_decisions(run_dir/'decisions.json')
       -> store.upsert_targets(result.target_states)   (refresh tiers for the next fetch, plan 6.2)
 
-Decision table (5.8):
-  A. plan group x VAMSYS (key op,cs,orig,dest; on carrier change also the original-carrier key):
-     no VAMSYS + ACTIVE -> CREATE_PLAN per calibrated slot; no VAMSYS + not ACTIVE -> WATCH_PLAN;
-     VAMSYS + ACTIVE -> greedy pairing (|dep diff| + slot_pair_day_penalty x |days symmetric diff|):
-        paired & differs -> UPDATE; paired & same -> KEEP;
-        unpaired VAMSYS id within vamsys_bank_match of a bank -> UPDATE else RETIRE_REDUNDANT;
-        unpaired slot -> CREATE_EXTRA_SLOT;
-     VAMSYS + not ACTIVE -> RETIRE_DEFERRED.
-     (SCHED_ONLY with current schedules counts as confirmed for an EXISTING VAMSYS route — as legacy
-      ``direct_sched`` — so FR24 future schedules never defer a planned route; it never creates.)
-  B. VAMSYS only: ACTIVE/SCHED_ONLY (not occasional old-carrier) -> KEEP_UNPLANNED calibrated => UPDATE/KEEP;
-     rotation-gap leg without FR24 actuals -> HOLD; NO_DATA -> HOLD (refetch, review); else RETIRE with the
-     specific reason.
-  C. FR24 only: acts >= fr24_add_min_acts over >= fr24_add_min_weeks (rotation gap: rotation_gap_add_min_acts)
-     -> CREATE_FR24 (one row per bank, each weekday in one bank only); irregular -> CHARTER;
-     bad callsign / orig==dest -> POSITIONING.
-  D. missing airports -> AIRPORT_ADD (+ depends_on_airports on the routes).
-  E. idempotency: End Date already set -> no second retire (decision kept, ``changes`` empty, ALREADY_RETIRING);
-     still needed -> UPDATE clearing end_date (review); UPDATE keeps Cost Index, creates use
-     cfg.default_cost_index[op]; every commercial VAMSYS route gets exactly one decision in VROUTE_CATEGORIES
-     (``check_closure``). Routes with an End Date are paired only after routes without one.
-Every threshold application increments ``BuildResult.threshold_hits[<threshold name>]`` (plan 5.9 report).
+R2 calibrates plans with flown banks. R3 pairs plans and IDs, allocates each verified flight once, then uses
+the per-slot evidence for actions (slot_decisions.py). The dated evidence and the action are saved together.
 
 Export contract: RETIRE* decisions carry ``changes=[end_date '' -> effective_time]``; already-retiring ones have
 ``changes == []`` and must not be written to the retire CSVs (same rule as UPDATE: only rows with changes).
@@ -48,13 +28,13 @@ import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from . import util_time as ut
 from .airport_aliases import Aliases, resolve as resolve_aliases
 from .evidence import build_evidence, fd5_utc_check
 from .fleets import FleetRecommendation, audit_fleets, recommend_fleets
-from .models import (VROUTE_CATEGORIES, Bank, Confidence, Decision, DecisionCategory, Evidence, EvidenceState,
+from .models import (VROUTE_CATEGORIES, Bank, Decision, DecisionCategory, Evidence, EvidenceState,
                      EvidenceSummary, FieldChange, PlanData, PlanGroup, PlanSlot, Priority, Reason, ReasonCode,
                      RotationGap, RouteKey, RouteTarget, RunMeta, TargetKind, TargetState, VRoute)
 
@@ -125,14 +105,6 @@ def _within(pair: tuple[int, int], dep1: str, arr1: str, dep2: str, arr2: str) -
     return _d(dep1, dep2) <= pair[0] and _d(arr1, arr2) <= pair[1]
 
 
-def _same_date(b1: Bank, b2: Bank, wd: int) -> bool:
-    """Both banks have an actual departure on the same UTC date that falls on weekday ``wd``."""
-    d1 = {ut.ts_utc_date(t) for t in b1.act_ts if ut.ts_utc_weekday(t) == wd}
-    return bool(d1) and any(ut.ts_utc_date(t) in d1 for t in b2.act_ts)
-
-
-#: default for the (not yet configurable) threshold ``weekday_drop_min_coverage`` (plan 5.5, weekday drop):
-#: a weekday is dropped only when every remaining planned weekday was flown in >= this share of the observed weeks.
 WEEKDAY_DROP_MIN_COVERAGE = 0.75
 
 
@@ -150,20 +122,6 @@ def _weekday_occurrences(wd: int, t0: int, t1: int) -> int:
     return 0 if first >= n else (n - 1 - first) // 7 + 1
 
 
-def _coverage_ok(keep_days, weeks_by_wd: Mapping[int, int], t0: int | None, t1: int | None, th) -> bool:
-    """Absence of a weekday is evidence only if the route is otherwise well observed: each kept weekday was flown
-    on >= weekday_drop_min_coverage of its own occurrences between the first and last actual (partial weeks at
-    the season start / data end do not count against it)."""
-    if not keep_days or t0 is None or t1 is None:
-        return False
-    cov = _drop_coverage(th)
-    for wd in keep_days:
-        occ = _weekday_occurrences(wd, t0, t1)
-        if occ <= 0 or weeks_by_wd.get(wd, 0) / occ < cov:
-            return False
-    return True
-
-
 def _day_shift(from_hm: str, to_hm: str) -> int:
     """Weekday shift when a departure moves from ``from_hm`` to ``to_hm`` by the shortest way round the clock
     (23:55 -> 00:25 = +1, 00:10 -> 23:50 = -1, else 0)."""
@@ -177,39 +135,11 @@ def _shift_wd(d: Mapping[int, Any], k: int) -> dict:
     return {(wd + k) % 7: v for wd, v in d.items()} if k else dict(d)
 
 
-def _key_frame_stats(ev: Evidence, frame_dep: str, recent_start: int | None):
-    """Key-level actual weekday stats of all (non-superseded) banks, expressed in the time frame of ``frame_dep``:
-    ({wd: acts}, {wd: set(week idx)}, {wd: recent acts}, first_act_ts, last_act_ts)."""
-    acts: dict[int, int] = defaultdict(int)
-    weeks: dict[int, set] = defaultdict(set)
-    recent: dict[int, int] = defaultdict(int)
-    ts_all = []
-    for b in ev.banks:
-        k = _day_shift(b.mode_dep, frame_dep)
-        for wd, n in b.day_acts.items():
-            acts[(wd + k) % 7] += n
-        for wd, ws in b.day_weeks.items():
-            weeks[(wd + k) % 7] |= set(ws)
-        for t in b.act_ts:
-            ts_all.append(t)
-            if recent_start is None or t >= recent_start:
-                recent[(ut.ts_utc_weekday(t) + k) % 7] += 1
-    return acts, weeks, recent, (min(ts_all) if ts_all else None), (max(ts_all) if ts_all else None)
-
-
 def _bank_recent_on(b: Bank, wd: int | None, recent_start: int | None) -> bool:
     """Bank has an actual in the recent window (on weekday ``wd`` when given)."""
     if recent_start is None:
         return True
     return any(t >= recent_start and (wd is None or ut.ts_utc_weekday(t) == wd) for t in b.act_ts)
-
-
-def _bank_act_weeks(b: Bank) -> int:
-    return len(set().union(*b.day_weeks.values())) if b.day_weeks else 0
-
-
-def _act_weeks(ev: Evidence, anchor: int) -> int:
-    return len({ut.week_index(o.sched_dep or o.real_dep or o.ev_ts, anchor) for o in ev.observations if o.is_actual})
 
 
 def _is_confirmed(ev: Evidence | None) -> bool:
@@ -249,7 +179,7 @@ def _plan_slots_with_fd5(cfg: "Config", legs, ev: Evidence | None) -> tuple[list
 def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
                     vamsys_routes: Sequence[VRoute] = (), *, promoted: bool = False,
                     hits: Counter | None = None) -> list[CalibratedSlot]:
-    """5.5 / 5.6: merge micro-splits, FR24 time override, weekday add/drop, missing banks, single-day promotion."""
+    """Propose plan times and weekdays from flown banks. R3 validates changes and extra slots after assignment."""
     th = cfg.thresholds
     hits = hits if hits is not None else Counter()
     confirmed = _is_confirmed(evidence)
@@ -260,6 +190,17 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
     raw, fd5 = _plan_slots_with_fd5(cfg, legs, ev)
 
     # --- step 1: attach to the closest FR24 bank, merge micro-splits
+    # A cluster can contain two genuine departures on the same local date. Keep those
+    # plan occurrences independent even when they are less than plan_attach apart.
+    from .slot_inputs import plan_windows
+    service_dates = {}
+    def dates(sl):
+        if id(sl) not in service_dates:
+            service_dates[id(sl)] = {day for w in plan_windows(cfg,group,[sl])
+                                     for day,_ in w.occurrences(w.end,cfg.plan_tz_offset_min*60)}
+        return service_dates[id(sl)]
+    def disjoint(left,right):
+        return all(dates(a).isdisjoint(dates(b)) for a in left for b in right)
     single_bank = confirmed and len(banks) == 1
     grouped: list[dict] = []
     for sl in raw:
@@ -271,7 +212,7 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
         for g in grouped:
             same = c_idx is not None and g["c_idx"] == c_idx
             close = single_bank and _within(th.micro_split_merge, sl.dep, sl.arr, g["dep"], g["arr"])
-            if same or close:
+            if (same or close) and disjoint(g["subslots"],[sl]):
                 g["days"] |= sl.days
                 g["subslots"].append(sl)
                 if close and not same:
@@ -297,7 +238,8 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
                 g["bank"], g["how"] = bi, "calibrate"
     merged: list[dict] = []
     for g in grouped:
-        tgt = next((m for m in merged if g["bank"] is not None and m["bank"] == g["bank"]), None)
+        tgt = next((m for m in merged if g["bank"] is not None and m["bank"] == g["bank"]
+                    and disjoint(m["subslots"],g["subslots"])), None)
         if tgt is None:
             merged.append(g)
         else:
@@ -311,7 +253,6 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
         g["arr"] = g["plan_arr"] = rep.arr
 
     total_act_days = frozenset().union(*(b.act_days for b in banks.values()))
-    used: set[int] = set()
     out: list[CalibratedSlot] = []
     for g in merged:
         cs = CalibratedSlot(dep=g["dep"], arr=g["arr"], days=frozenset(g["days"]), plan_dep=g["plan_dep"],
@@ -324,7 +265,6 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
             cs.bank_index = g["bank"]
             hits["plan_attach" if g["how"] == "attach" else "plan_calibrate"] += 1
             cl = banks[cs.bank_index]
-            used.add(cs.bank_index)
         if len(g["subslots"]) > 1:
             cs.add(RC.MICRO_SPLIT_MERGED, n=len(g["subslots"]))
             if g["close_merge"]:
@@ -337,7 +277,8 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
             dd, da = _d(cs.plan_dep, cl.mode_dep), _d(cs.plan_arr, cl.mode_arr)
             dst = cl.recent_obs >= th.time_override_min_acts and dd in th.dst_shift_min
             trust = cl.acts >= th.time_override_min_acts or dst
-            if trust and (dd > th.time_tolerance_min or da > th.time_tolerance_min):
+            shared = any(m is not g and m["bank"]==g["bank"] for m in merged)
+            if trust and not shared and (dd > th.time_tolerance_min or da > th.time_tolerance_min):
                 k = _day_shift(cs.dep, cl.mode_dep)
                 if k:
                     cs.days = ut.shift_days(cs.days, k)
@@ -359,7 +300,6 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
             rs = ev.info.get("recent_start_ts") if ev else None
             k2 = _day_shift(cl.mode_dep, cs.dep)            # bank frame -> slot frame
             dweeks = _shift_wd(cl.day_weeks, k2)
-            dacts = _shift_wd(cl.day_acts, k2)
             add = {wd for wd, ws in dweeks.items()
                    if len(ws) >= th.weekday_add_min_weeks and _bank_recent_on(cl, (wd - k2) % 7, rs)} - cs.days
             blocked = {wd for wd, ws in dweeks.items() if len(ws) >= th.weekday_add_min_weeks} - cs.days - add
@@ -370,58 +310,8 @@ def calibrate_slots(cfg: "Config", group: PlanGroup, evidence: Evidence | None,
                 cs.add(RC.WEEKDAY_ADDED, old=sorted(cs.days), new=sorted(new))
                 cs.days = frozenset(new)
                 hits["weekday_add_min_weeks"] += 1
-            weeks = _bank_act_weeks(cl)
-            drop = {wd for wd in cs.days if not dacts.get(wd)}     # 0 ACTUAL flights in this bank
-            if drop and weeks >= th.weekday_drop_min_weeks and cs.days - drop:
-                if _coverage_ok(cs.days - drop, {wd: len(ws) for wd, ws in dweeks.items()},
-                                cl.act_ts[0] if cl.act_ts else None, cl.act_ts[-1] if cl.act_ts else None, th):
-                    new = cs.days - drop
-                    cs.add(RC.WEEKDAY_DROPPED, review=True, weeks=weeks, old=sorted(cs.days), new=sorted(new))
-                    cs.days = frozenset(new)
-                    hits["weekday_drop_min_weeks"] += 1
-                else:
-                    hits["weekday_drop_min_coverage(kept)"] += 1
         out.append(cs)
 
-    # plan slots FR24 never shows (no bank within plan_calibrate although the key was observed for weeks)
-    if confirmed and ev is not None and ev.season_weeks_observed >= th.weekday_drop_min_weeks:
-        for cs in out:
-            if cs.bank_index is None:
-                cs.unflown = True
-
-    # --- step 3: FR24 banks missing from the plan. Each weekday belongs to one bank (delay drift of the same
-    # flight), unless both banks flew on the same date (a genuine second operation that day).
-    if banks:
-        live_v = [v for v in vamsys_routes if v.dep and v.arr and not v.has_end_date]
-        slot_banks = [(s, banks[s.bank_index]) for s in out if s.bank_index is not None]
-        for idx in sorted(banks, key=lambda i: (-banks[i].acts, -banks[i].obs, i)):
-            cl = banks[idx]
-            if idx in used:
-                continue
-            if any(_within(th.extra_slot_separation, s.dep, s.arr, cl.mode_dep, cl.mode_arr) for s in out):
-                continue
-            v_match = any(_within(th.vamsys_bank_match, v.dep, v.arr, cl.mode_dep, cl.mode_arr) for v in live_v)
-            if cl.acts >= th.extra_slot_min_acts or (v_match and cl.obs >= 1):
-                days0 = cl.act_days or cl.days
-                days = set()
-                for wd in days0:
-                    covering = [b for s, b in slot_banks if wd in s.days]
-                    if not covering or any(_same_date(cl, b, wd) for b in covering):
-                        days.add(wd)
-                if not days:
-                    hits["extra_slot_weekday_dedup"] += 1
-                    continue
-                cs = CalibratedSlot(dep=cl.mode_dep, arr=cl.mode_arr, days=frozenset(days), bank_index=idx,
-                                    from_fr24_extra=True)
-                slot_banks.append((cs, cl))
-                cs.add(RC.EXTRA_SLOT, acts=cl.acts, obs=cl.obs)
-                if cl.acts >= th.extra_slot_min_acts:
-                    hits["extra_slot_min_acts"] += 1
-                else:
-                    cs.add(RC.VAMSYS_MATCHES_BANK, bank=cl.label)
-                    hits["vamsys_bank_match"] += 1
-                out.append(cs)
-                used.add(idx)
     return out
 
 
@@ -478,8 +368,7 @@ class _R:
     # ---------------------------------------------------------------- decision factory
     def add(self, d: Decision) -> Decision:
         if d.category in REPORT_CATS and d.needs_review:
-            # report-only rows are never exported; only a refetch request stays a meaningful review item
-            d.review_flags = [f for f in d.review_flags if f == str(RC.NO_DATA_REFETCH)]
+            d.review_flags = [f for f in d.review_flags if f == RC.SLOT_CONFLICT]
             d.needs_review = bool(d.review_flags)
         if d.vroute_id:
             self.consumed.add(d.vroute_id)
@@ -496,7 +385,7 @@ class _R:
     def fr24_rec(self, op, orig, dest, rtype, ev: Evidence) -> FleetRecommendation:
         """Fleets for a route known only from FR24 (C: CREATE_FR24 / CHARTER / POSITIONING). Body tier from the
         filtered ``ev.fleet_ids`` (one-off substitutions below fr24_ac_min_share ignored), exactly what the route
-        gets on the next run once it is in VAMSYS (B: _keep_unplanned) — passing the raw ``ev.ac_counter`` as plan
+        gets on the next run once it is in VAMSYS (table B) — passing the raw ``ev.ac_counter`` as plan
         types here made a single narrowbody substitution turn a widebody route MIXED, so the next run reported
         FLEET_EXTRA (not idempotent). The raw codes are only a fallback when none of them maps to a fleet."""
         return self.rec(op, orig, dest, rtype, fd2=() if ev.fleet_ids else list(ev.ac_counter), ev=ev)
@@ -505,14 +394,6 @@ class _R:
     def apply_rec(d: Decision, rec: FleetRecommendation) -> None:
         for r in rec.reasons:
             d.add_reason(r.code, review=r.code in rec.review_flags, **r.params)
-
-    def confidence(self, d: Decision, ev: Evidence | None) -> None:
-        if d.needs_review or ev is None or ev.state == S.NO_DATA:
-            d.confidence = Confidence.LOW
-        elif ev.state == S.ACTIVE and ev.acts >= 5:
-            d.confidence = Confidence.HIGH
-        else:
-            d.confidence = Confidence.MEDIUM
 
     def create(self, cat: DecisionCategory, key: RouteKey, rtype: str, slot_dep: str, slot_arr: str,
                days: Iterable[int], rec: FleetRecommendation, ev: Evidence | None, **kw) -> Decision:
@@ -552,33 +433,11 @@ class _R:
         changes = _changes(cur, tgt)
         d = Decision(category=cat_change if changes else cat_same, target=tgt, vroute_id=vr.id, current=cur,
                      changes=changes, evidence=EvidenceSummary.from_evidence(ev), **kw)
-        if vr.has_end_date:
-            d.add_reason(RC.END_DATE_CLEARED, review=True, end_date=vr.end_date)
         audit = audit_fleets(self.cfg, vr.fleet_ids, rec)
-        for c in changes:
-            if c.field not in ("fleet_ids", "end_date"):
-                d.add_reason(RC.FIELD_CHANGED, field=c.field, old=c.old, new=c.new)
         for r in audit.reasons:
             d.add_reason(r.code, **r.params)
         self.apply_rec(d, rec)
         return d
-
-    def retire(self, vr: VRoute, cat: DecisionCategory, ev: Evidence | None, code: str, review: bool = False,
-               **params) -> Decision:
-        cur = RouteTarget.from_vroute(vr)
-        if vr.has_end_date:
-            tgt = dataclasses.replace(cur)
-            changes = []
-        else:
-            tgt = dataclasses.replace(cur, end_date=self.eff)
-            changes = [FieldChange("end_date", "", self.eff)]
-        d = Decision(category=cat, target=tgt, vroute_id=vr.id, current=cur, changes=changes,
-                     evidence=EvidenceSummary.from_evidence(ev))
-        d.add_reason(code, review=review, **params)
-        if vr.has_end_date:
-            d.add_reason(RC.ALREADY_RETIRING, end_date=vr.end_date)
-        return d
-
 
 def _changes(cur: RouteTarget, tgt: RouteTarget) -> list[FieldChange]:
     out = []
@@ -593,63 +452,6 @@ def _changes(cur: RouteTarget, tgt: RouteTarget) -> list[FieldChange]:
         elif (a or "") != (b or ""):
             out.append(FieldChange(f, a, b))
     return out
-
-
-def _select_fr24_banks(ev: Evidence, th) -> list[tuple[int, Bank]]:
-    """Banks that become routes for FR24-driven keys (5.8 B/C): acts >= extra_slot_min_acts, else the top bank
-    with an actual, else (schedules only) banks with >=2 recent obs, else the top bank."""
-    b = list(enumerate(ev.banks))
-    return ([x for x in b if x[1].acts >= th.extra_slot_min_acts] or [x for x in b if x[1].acts >= 1][:1]
-            or [x for x in b if x[1].recent_obs >= 2] or b[:1])
-
-
-def _assign_weekdays(ev: Evidence, sel: list[tuple[int, Bank]]) -> dict[int, frozenset[int]]:
-    """One weekday -> one bank: every flown weekday of the key goes to the selected bank with most actuals on that
-    weekday (ties: bank acts). Schedules-only keys use scheduled weekdays."""
-    if not sel:
-        return {}
-    ref = sel[0][1].mode_dep                                   # common frame; results converted per bank
-    acts, _, _, _, _ = _key_frame_stats(ev, ref, None)
-    days = {wd for wd, n in acts.items() if n} or {
-        (wd + _day_shift(b.mode_dep, ref)) % 7 for b in ev.banks for wd in b.days}
-    won: dict[int, set[int]] = defaultdict(set)
-    for wd in sorted(days):
-        def score(ib):
-            i, b = ib
-            k = _day_shift(b.mode_dep, ref)
-            return (_shift_wd(b.day_acts, k).get(wd, 0), (wd - k) % 7 in b.days, b.acts, -i)
-        best = max(sel, key=score)
-        won[best[0]].add(wd)
-    return {i: ut.shift_days(won[i], _day_shift(ref, b.mode_dep)) for i, b in sel}
-
-
-def _fr24_days(base: frozenset[int], won: frozenset[int], ev: Evidence, th, hits: Counter,
-               frame_dep: str = "") -> tuple[frozenset[int], list]:
-    """Weekdays for an existing route of an FR24-driven key: (base ∪ add) − drop where add = won weekdays seen in
-    >= weekday_add_min_weeks distinct weeks, drop = weekdays with 0 observations of the key (only after
-    >= weekday_drop_min_weeks observed weeks). Closure operation -> idempotent."""
-    reasons = []
-    acts, weeks, recent, t0, t1 = _key_frame_stats(ev, frame_dep, ev.info.get("recent_start_ts"))
-    add = {wd for wd in won if len(weeks.get(wd, ())) >= th.weekday_add_min_weeks and recent.get(wd, 0) >= 1}
-    drop = set()
-    if ev.season_weeks_observed >= th.weekday_drop_min_weeks and t0 is not None:
-        drop = {wd for wd in range(7) if not acts.get(wd)}       # 0 actual flights of the key on that weekday
-        keep = (base | add) - drop
-        if drop & (base | add) and not _coverage_ok(keep, {wd: len(s) for wd, s in weeks.items()}, t0, t1, th):
-            hits["weekday_drop_min_coverage(kept)"] += 1
-            drop = set()
-    new = (base | add) - drop
-    if not new:
-        new = won or base
-    if new != base:
-        if add - base:
-            reasons.append(Reason(RC.WEEKDAY_ADDED, {"old": sorted(base), "new": sorted(new)}))
-            hits["weekday_add_min_weeks"] += 1
-        if base & drop:
-            reasons.append(Reason(RC.WEEKDAY_DROPPED, {"weeks": ev.season_weeks_observed, "old": sorted(base),
-                                                       "new": sorted(new)}))
-            hits["weekday_drop_min_weeks"] += 1
-    return frozenset(new), reasons
 
 
 def _callsign_ok(cs: str, has_number: bool = False) -> bool:
@@ -672,13 +474,8 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     now_dt = ut.ts_to_dt(now) if now is not None else _dt.datetime.now(ut.UTC)
     eff = cfg.effective_time(now_dt)
     R = _R(cfg, vamsys, evidence, index, eff)
-    # Keep the actual per-slot pairing. Decision.plan_refs may instead describe the whole plan group.
-    bindings, unused = {}, []
     th = cfg.thresholds
     comm = vamsys.commercial_routes
-    v_by_key: dict[RouteKey, list[VRoute]] = defaultdict(list)
-    for v in comm:
-        v_by_key[v.key].append(v)
     if aliases is None:
         aliases = resolve_aliases(cfg.manual_airport_alias, vamsys.airports, None, ())
         gaps_v = {(g.op, g.out_callsign, cfg.vamsys_airport(g.orig), cfg.vamsys_airport(g.dest)): g
@@ -686,366 +483,8 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     else:
         gaps_v = rotation_gaps
 
-    # ------------------------------------------------------------------ 5.6 single-day + carrier change -> work list
-    work: list[tuple[RouteKey, RouteKey, PlanGroup, bool]] = []   # (target_key, raw_key, group, promoted)
-    target_keys: set[RouteKey] = set(groups)
-    for rk in sorted(groups):
-        g = groups[rk]
-        ev = R.ev(rk)
-        promoted = False
-        if g.is_single_day_only:
-            if ev.state == S.ACTIVE and ev.acts >= th.single_day_promote_acts:
-                promoted = True
-                R.hits["single_day_promote_acts"] += 1
-            else:
-                op, cs, o, dd = rk
-                d = Decision(category=C.WATCH_PLAN, group_key=rk, plan_refs=[l.src_ref for l in g.legs],
-                             target=RouteTarget(op=op, callsign=cs, number=g.number, orig=o, dest=dd,
-                                                type=g.route_type, dep=g.raw_slots[0].dep, arr=g.raw_slots[0].arr,
-                                                days=g.raw_slots[0].days),
-                             evidence=EvidenceSummary.from_evidence(ev))
-                d.add_reason(RC.SINGLE_DAY_IGNORED, why=f"本季实飞{ev.acts}班<{th.single_day_promote_acts}")
-                d.details["single_day"] = True
-                bindings[id(d)] = g.raw_slots[:1]
-                unused.extend((rk, rk, [p]) for p in g.raw_slots[1:])
-                R.confidence(d, ev)
-                R.add(d)
-                continue
-        tk = rk
-        if ev.state == S.CARRIER_CHANGED:
-            nk = (ev.info["new_op"], ev.info["new_callsign"], rk[2], rk[3])
-            if nk in target_keys:
-                R.warnings.append(f"{rk}: 换承运目标 {nk} 已是计划组，不重定向")
-            else:
-                tk = nk
-                target_keys.add(nk)
-                R.hits["carrier_change_min_acts"] += 1
-        work.append((tk, rk, g, promoted))
-
-    rs = index.recent_start_ts
-    # ------------------------------------------------------------------ A. plan groups x VAMSYS
-    plan_target_keys = {tk for tk, _, _, _ in work}
-    for tk, rk, g, promoted in work:
-        op, cs, orig, dest = tk
-        ev = R.ev(tk)
-        rtype = "cargo" if cfg.is_cargo_op(op) else g.route_type
-        v_cands = [v for v in v_by_key.get(tk, []) if v.id not in R.consumed]
-        via_old = False
-        if not v_cands and tk != rk:
-            v_cands = [v for v in v_by_key.get(rk, []) if v.id not in R.consumed]
-            via_old = bool(v_cands)
-        refs = [l.src_ref for l in g.legs]
-        common = {"group_key": rk}
-
-        def notes(d: Decision) -> None:
-            if tk != rk:
-                d.add_reason(RC.CARRIER_CHANGED, new_callsign=cs, old_callsign=rk[1])
-                if via_old:
-                    d.add_reason(RC.MATCHED_VIA_OLD_OPERATOR, old_callsign=rk[1])
-            if promoted:
-                d.add_reason(RC.SINGLE_DAY_PROMOTED, acts=ev.acts)
-            if ev.state == S.ACTIVE and ev.other_ops:
-                others = {f"{a}/{b}": n for a, b, n in ev.other_ops}
-                d.add_reason(RC.MIXED_CARRIER, op=op, acts=ev.acts, others=others)
-            if ev.state == S.NO_DATA:
-                d.add_reason(RC.NO_DATA_REFETCH, review=True)
-
-        confirmed = _is_confirmed(ev)
-        slots = calibrate_slots(cfg, g, ev if confirmed else None, v_cands, promoted=promoted, hits=R.hits)
-        live_v = [v for v in v_cands if not v.has_end_date] or v_cands
-        vfleets = frozenset().union(*(v.fleet_ids for v in live_v)) if live_v else frozenset()
-        rec = R.rec(op, orig, dest, rtype, fd2=g.fd2_codes, ev=ev, vfleets=vfleets)
-
-        def slot_reasons(d: Decision, s: CalibratedSlot) -> None:
-            bindings[id(d)] = s.subslots
-            for r in s.reasons:
-                d.add_reason(r.code, review=r.code in s.review_flags, **r.params)
-
-        def slot_bank(s: CalibratedSlot):
-            return ev.banks[s.bank_index] if (s.bank_index is not None and ev.banks) else None
-
-        def slot_recent(s: CalibratedSlot) -> bool:
-            """5.8 creates need >=1 actual in the recent window (FR24-derived slots: in that bank)."""
-            b = slot_bank(s)
-            if s.from_fr24_extra and b is not None:
-                return _bank_recent_on(b, None, rs)
-            return ev.recent_acts >= 1
-
-        def slot_last(s: CalibratedSlot) -> str:
-            b = slot_bank(s)
-            t = b.act_ts[-1] if (s.from_fr24_extra and b is not None and b.act_ts) else ev.last_act
-            return ut.ts_utc_date(t) if t else ""
-
-        def confirm(d: Decision) -> None:
-            if ev.state == S.SCHED_ONLY:
-                d.add_reason(RC.PLAN_FR24_SCHEDULED, obs=ev.obs)
-            else:
-                d.add_reason(RC.PLAN_FR24_CONFIRMED, acts=ev.acts)
-
-        if not v_cands:
-            for i, s in enumerate(slots, 1):
-                fresh_ok = slot_recent(s)
-                cat = C.CREATE_PLAN if (ev.state == S.ACTIVE and not s.unflown and fresh_ok) else C.WATCH_PLAN
-                d = R.create(cat, tk, rtype, s.dep, s.arr, s.days, rec, ev, plan_refs=s.src_refs or refs,
-                             slot_index=f"{i}/{len(slots)}", **common)
-                if s.from_fr24_extra:
-                    d.details["fr24_extra_slot"] = True
-                if cat == C.CREATE_PLAN:
-                    confirm(d)
-                elif s.unflown:
-                    d.add_reason(RC.PLAN_SLOT_NOT_FLOWN, dep=s.dep, arr=s.arr, weeks=ev.season_weeks_observed)
-                    R.hits["weekday_drop_min_weeks(slot)"] += 1
-                elif ev.state == S.ACTIVE:
-                    d.add_reason(RC.NOT_RECENT, last_date=slot_last(s), days=th.recent_window_days)
-                    R.hits["recent_window_days(create)"] += 1
-                else:
-                    d.add_reason(RC.PLAN_NOT_FLOWN, state=str(ev.state))
-                slot_reasons(d, s)
-                notes(d)
-                d.details.update(plan_dep=s.plan_dep, plan_arr=s.plan_arr, plan_days=sorted(s.plan_days))
-                R.confidence(d, ev)
-                R.add(d)
-            continue
-
-        if not confirmed:
-            # The legacy action retires/defer all candidates without pairing. Align its evidence
-            # only, with the same live-ID-first rule used for confirmed schedules below.
-            pairs, _, rest = pair_slots(cfg, [v for v in v_cands if not v.has_end_date], slots)
-            ending_pairs, _, rest = pair_slots(cfg, [v for v in v_cands if v.has_end_date], rest)
-            paired = {v.id: s.subslots for v,s in pairs + ending_pairs}
-            unused.extend((tk, rk, s.subslots) for s in rest if s.subslots)
-            for v in v_cands:
-                d = R.retire(v, C.RETIRE_DEFERRED, ev, RC.DEFERRED_PLAN_NOT_FLOWN, state=str(ev.state))
-                bindings[id(d)] = paired.get(v.id, ())
-                d.group_key, d.plan_refs = rk, refs
-                notes(d)
-                R.confidence(d, ev)
-                R.add(d)
-            continue
-
-        # pairing: routes without End Date first, then (only for leftover slots) end-dated ones
-        fresh = [v for v in v_cands if not v.has_end_date]
-        ending = [v for v in v_cands if v.has_end_date]
-        pairs, un_v, un_s = pair_slots(cfg, fresh, slots)
-        pairs2, un_v2, un_s = pair_slots(cfg, ending, un_s)
-        pairs += pairs2
-        un_v += un_v2
-        for (v, s) in pairs:
-            if v.days != s.days:
-                R.hits["slot_pair_day_penalty"] += 1
-        n = len(slots)
-        idx_of = {id(s): i for i, s in enumerate(slots, 1)}
-        for v, s in sorted(pairs, key=lambda p: idx_of[id(p[1])]):
-            bank = ev.banks[s.bank_index] if s.bank_index is not None else None
-            d = R.vroute_decision(v, cat_change=C.UPDATE, cat_same=C.KEEP, key=tk, rtype=rtype, dep=s.dep,
-                                  arr=s.arr, days=s.days, rec=rec, ev=ev, bank=bank, plan_refs=s.src_refs or refs,
-                                  slot_index=f"{idx_of[id(s)]}/{n}", **common)
-            confirm(d)
-            slot_reasons(d, s)
-            notes(d)
-            d.details.update(plan_dep=s.plan_dep, plan_arr=s.plan_arr, plan_days=sorted(s.plan_days))
-            R.confidence(d, ev)
-            R.add(d)
-        used_banks = {s.bank_index for s in slots if s.bank_index is not None}
-        for v in un_v:
-            hit = None
-            if not v.has_end_date and v.dep:
-                for bi, b in enumerate(ev.banks):
-                    if bi not in used_banks and _within(th.vamsys_bank_match, v.dep, v.arr, b.mode_dep, b.mode_arr):
-                        hit = (bi, b)
-                        break
-            if hit is not None:
-                bi, b = hit
-                used_banks.add(bi)
-                R.hits["vamsys_bank_match"] += 1
-                d = R.vroute_decision(v, cat_change=C.UPDATE, cat_same=C.KEEP, key=tk, rtype=rtype,
-                                      dep=b.mode_dep, arr=b.mode_arr, days=b.act_days or b.days, rec=rec, ev=ev,
-                                      bank=b, plan_refs=refs, **common)
-                d.add_reason(RC.VAMSYS_MATCHES_BANK, bank=b.label)
-            else:
-                d = R.retire(v, C.RETIRE_REDUNDANT, ev, RC.VAMSYS_REDUNDANT)
-                d.group_key, d.plan_refs = rk, refs
-            notes(d)
-            R.confidence(d, ev)
-            R.add(d)
-        for s in un_s:
-            if s.unflown:
-                d = R.create(C.WATCH_PLAN, tk, rtype, s.dep, s.arr, s.days, rec, ev, plan_refs=s.src_refs or refs,
-                             slot_index=f"{idx_of[id(s)]}/{n}", **common)
-                d.add_reason(RC.PLAN_SLOT_NOT_FLOWN, dep=s.dep, arr=s.arr, weeks=ev.season_weeks_observed)
-                R.hits["weekday_drop_min_weeks(slot)"] += 1
-                slot_reasons(d, s)
-                notes(d)
-                R.confidence(d, ev)
-                R.add(d)
-                continue
-            if not slot_recent(s):
-                d = R.create(C.WATCH_PLAN, tk, rtype, s.dep, s.arr, s.days, rec, ev, plan_refs=s.src_refs or refs,
-                             slot_index=f"{idx_of[id(s)]}/{n}", **common)
-                d.add_reason(RC.NOT_RECENT, last_date=slot_last(s), days=th.recent_window_days)
-                R.hits["recent_window_days(create)"] += 1
-                slot_reasons(d, s)
-                notes(d)
-                R.confidence(d, ev)
-                R.add(d)
-                continue
-            d = R.create(C.CREATE_EXTRA_SLOT, tk, rtype, s.dep, s.arr, s.days, rec, ev, plan_refs=s.src_refs or refs,
-                         slot_index=f"{idx_of[id(s)]}/{n}", **common)
-            confirm(d)
-            slot_reasons(d, s)
-            notes(d)
-            d.details.update(plan_dep=s.plan_dep, plan_arr=s.plan_arr, plan_days=sorted(s.plan_days),
-                             vamsys_routes=len(v_cands))
-            R.confidence(d, ev)
-            R.add(d)
-
-    # ------------------------------------------------------------------ B. VAMSYS routes not in the plan
-    rest: dict[RouteKey, list[VRoute]] = defaultdict(list)
-    for v in comm:
-        if v.id not in R.consumed:
-            rest[v.key].append(v)
-    plan_by_num_od: dict[tuple[str, str, str], list[RouteKey]] = defaultdict(list)
-    for tk in plan_target_keys:
-        plan_by_num_od[(R.number(tk[1]), tk[2], tk[3])].append(tk)
-    for key in sorted(rest):
-        vs = rest[key]
-        op, cs, orig, dest = key
-        ev = R.ev(key)
-        num = R.number(cs)
-        alt_plan = [k for k in plan_by_num_od.get((num, orig, dest), []) if k[0] != op]
-        alt_acts = sum(1 for o in index.by_number_od.get((num, orig, dest), ()) if o.op != op and o.is_actual)
-        occasional = ev.state == S.ACTIVE and bool(alt_plan) and ev.acts <= 2 and alt_acts >= 5
-        if ev.state in (S.ACTIVE, S.SCHED_ONLY) and not occasional:
-            _keep_unplanned(R, key, vs, ev)
-            continue
-        if key in gaps_v and ev.acts == 0:
-            g = gaps_v[key]
-            for v in vs:
-                cur = RouteTarget.from_vroute(v)
-                d = Decision(category=C.HOLD, target=cur, vroute_id=v.id, current=cur,
-                             evidence=EvidenceSummary.from_evidence(ev))
-                d.add_reason(RC.HOLD_ROTATION_GAP_BLIND)
-                d.add_reason(RC.ROTATION_GAP_LEG, out_callsign=g.out_callsign, ret_callsign=g.ret_callsign)
-                R.confidence(d, ev)
-                R.add(d)
-            continue
-        for v in vs:
-            if occasional:
-                d = R.retire(v, C.RETIRE, ev, RC.RETIRE_OCCASIONAL_OLD_CARRIER, acts=ev.acts)
-            elif ev.state == S.CARRIER_CHANGED:
-                d = R.retire(v, C.RETIRE, ev, RC.RETIRE_CARRIER_CHANGED, new_callsign=ev.info.get("new_callsign"))
-            elif ev.state == S.ROUTE_CHANGED:
-                d = R.retire(v, C.RETIRE, ev, RC.RETIRE_ROUTE_CHANGED,
-                             other_ods=[f"{a}-{b}" for a, b, _ in ev.other_ods[:3]])
-            elif ev.state == S.STOPPED_PRE_SEASON:
-                d = R.retire(v, C.RETIRE, ev, RC.RETIRE_STOPPED_PRE_SEASON, last_date=ut.ts_utc_date(ev.pre_last_act),
-                             kind=str(ev.stopped_kind))
-            elif ev.state == S.STALE_SCHED:
-                d = R.retire(v, C.RETIRE, ev, RC.RETIRE_STALE_SCHED, last_date=ut.ts_utc_date(ev.last_obs))
-                R.hits["recent_window_days"] += 1
-            elif ev.state == S.NEVER_FLOWN:
-                d = R.retire(v, C.RETIRE, ev, RC.RETIRE_NEVER_FLOWN, days=th.never_flown_lookback_days)
-            else:  # NO_DATA: data blind spot -> hold, refetch
-                cur = RouteTarget.from_vroute(v)
-                d = Decision(category=C.HOLD, target=cur, vroute_id=v.id, current=cur,
-                             evidence=EvidenceSummary.from_evidence(ev))
-                d.add_reason(RC.NO_DATA_REFETCH, review=True)
-            if ev.state not in (S.CARRIER_CHANGED,) and "carrier_change_min_acts" in ev.info.get("threshold_blocked", []):
-                R.hits["carrier_change_min_acts(blocked)"] += 1
-            R.confidence(d, ev)
-            R.add(d)
-
-    # ------------------------------------------------------------------ C. FR24 only
-    known = set(groups) | plan_target_keys | {v.key for v in vamsys.routes}
-    planned_by_num_od: dict[tuple[str, str, str], set[RouteKey]] = defaultdict(set)
-    for k in plan_target_keys | {v.key for v in comm}:
-        planned_by_num_od[(R.number(k[1]), k[2], k[3])].add(k)
-    for key in sorted(k for k in index.by_key if k not in known):
-        obs = index.by_key[key]
-        if all(o.op_source == "airline_fallback" for o in obs):
-            continue
-        ev = R.ev(key)
-        if ev.acts == 0:
-            continue
-        op, cs, orig, dest = key
-        is_gap = key in gaps_v
-        acts = [o for o in ev.observations if o.is_actual]
-        dates = sorted({ut.ts_utc_date(o.ev_ts) for o in acts})
-        regs = sorted({o.reg for o in acts if o.reg})
-        rtype = "cargo" if cfg.is_cargo_op(op) else "scheduled"
-        if not _callsign_ok(cs, any(o.number for o in acts)):
-            d = R.create(C.POSITIONING, key, rtype,
-                         ev.banks[0].mode_dep if ev.banks else "", ev.banks[0].mode_arr if ev.banks else "",
-                         frozenset(ut.ts_utc_weekday(o.ev_ts) for o in acts),
-                         R.fr24_rec(op, orig, dest, rtype, ev), ev)
-            d.reasons.clear()
-            d.needs_review, d.review_flags = False, []
-            d.add_reason(RC.POSITIONING_FLIGHT, why=f"呼号{cs}不规范")
-            d.evidence.dates, d.evidence.regs = dates, regs
-            R.confidence(d, ev)
-            R.add(d)
-            continue
-        weeks = _act_weeks(ev, index.season_start_ts)
-        ok = (ev.acts >= th.rotation_gap_add_min_acts) if is_gap else (
-            ev.acts >= th.fr24_add_min_acts and weeks >= th.fr24_add_min_weeks)
-
-        def report(code, **params) -> Decision:
-            d = R.create(C.CHARTER, key, rtype, ev.banks[0].mode_dep if ev.banks else "",
-                         ev.banks[0].mode_arr if ev.banks else "",
-                         frozenset(ut.ts_utc_weekday(o.sched_dep or o.ev_ts) for o in acts),
-                         R.fr24_rec(op, orig, dest, rtype, ev), ev)
-            d.reasons.clear()
-            d.needs_review, d.review_flags = False, []
-            d.add_reason(code, **params)
-            d.evidence.dates, d.evidence.regs = dates, regs
-            d.details.update(acts=ev.acts, weeks=weeks, recent_acts=ev.recent_acts,
-                             first=dates[0] if dates else "", last=dates[-1] if dates else "")
-            R.confidence(d, ev)
-            return R.add(d)
-
-        # mixed operation: same number + OD flown by another target op that is planned / in VAMSYS
-        mains = [k for k in planned_by_num_od.get((R.number(cs), orig, dest), ()) if k[0] != op]
-        if mains:
-            main = max(mains, key=lambda k: (R.ev(k).recent_acts, R.ev(k).acts, k))
-            mev = R.ev(main)
-            if not (ok and ev.recent_acts > mev.recent_acts):
-                report(RC.MIXED_OP_MINORITY, callsign=cs, acts=ev.acts, recent=ev.recent_acts, main=main[1],
-                       main_recent=mev.recent_acts)
-                R.hits["mixed_op_minority"] += 1
-                for md in R.decisions:
-                    if md.target.key == main and not any(r.code == RC.MIXED_CARRIER for r in md.reasons):
-                        md.add_reason(RC.MIXED_CARRIER, op=main[0], acts=mev.acts, others={f"{op}/{cs}": ev.acts})
-                continue
-        if not ok or not ev.banks:
-            report(RC.CHARTER_IRREGULAR, days=len(dates), dates=dates[:6])
-            if ev.acts >= th.fr24_add_min_acts or weeks >= th.fr24_add_min_weeks:
-                R.hits["fr24_add_min_acts/min_weeks"] += 1
-            continue
-        rec = R.fr24_rec(op, orig, dest, rtype, ev)
-        sel = _select_fr24_banks(ev, th)
-        won = _assign_weekdays(ev, sel)
-        sel = [(i, b) for i, b in sel if won.get(i) and _bank_recent_on(b, None, rs)]
-        if not sel or ev.recent_acts < 1:
-            report(RC.NOT_RECENT, last_date=ut.ts_utc_date(ev.last_act), days=th.recent_window_days)
-            R.hits["recent_window_days(create)"] += 1
-            continue
-        for n_i, (bi, b) in enumerate(sel, 1):
-            d = R.create(C.CREATE_FR24, key, rtype, b.mode_dep, b.mode_arr, won[bi], rec, ev,
-                         slot_index=f"{n_i}/{len(sel)}")
-            d.add_reason(RC.FR24_ONLY_ROUTE, acts=ev.acts, weeks=weeks)
-            if is_gap:
-                g = gaps_v[key]
-                d.add_reason(RC.ROTATION_GAP_LEG, out_callsign=g.out_callsign, ret_callsign=g.ret_callsign)
-                R.hits["rotation_gap_add_min_acts"] += 1
-            else:
-                R.hits["fr24_add_min_acts/min_weeks"] += 1
-            if ev.other_ops:
-                d.add_reason(RC.MIXED_CARRIER, op=op, acts=ev.acts, others={f"{a}/{c}": n for a, c, n in ev.other_ops})
-            if b.superseded:
-                d.add_reason(RC.BANK_SUPERSEDED, old=[f"{x['mode_dep']}-{x['mode_arr']}" for x in b.superseded])
-            d.evidence.regs = regs
-            R.confidence(d, ev)
-            R.add(d)
+    from .slot_decisions import classify
+    classify(R, groups, gaps_v)
 
     # ------------------------------------------------------------------ D. airports
     names = dict(airport_names or {})
@@ -1099,67 +538,7 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     )
     res = BuildResult(decisions=decisions, meta=meta, threshold_hits=R.hits, warnings=list(R.warnings))
     res.target_states = target_states_from(R.ev_cache, decisions, cfg)
-    from .slot_inputs import attach
-    attach(cfg, decisions, groups, bindings, unused, index.slot_facts)
     return res
-
-
-def _keep_unplanned(R: _R, key: RouteKey, vs: list[VRoute], ev: Evidence) -> None:
-    """5.8 B: VAMSYS route not in the plan but flown/scheduled in FR24 -> calibrate to FR24 (UPDATE / KEEP_UNPLANNED)."""
-    cfg, th = R.cfg, R.th
-    op, cs, orig, dest = key
-    rtype = "cargo" if cfg.is_cargo_op(op) else (vs[0].type if vs[0].type in ("scheduled", "cargo") else "scheduled")
-    live_v = [v for v in vs if not v.has_end_date] or vs
-    vfleets = frozenset().union(*(v.fleet_ids for v in live_v))
-    rec = R.rec(op, orig, dest, rtype, ev=ev, vfleets=vfleets)
-    sel = _select_fr24_banks(ev, th) if ev.banks else []
-    won = _assign_weekdays(ev, sel)
-    fake_slots = [CalibratedSlot(dep=b.mode_dep, arr=b.mode_arr, days=won.get(i) or b.act_days or b.days,
-                                 bank_index=i) for i, b in sel]
-    fresh = [v for v in vs if not v.has_end_date]
-    ending = [v for v in vs if v.has_end_date]
-    pairs, un_v, un_s = pair_slots(cfg, fresh, fake_slots)
-    pairs2, un_v2, _ = pair_slots(cfg, ending, un_s)
-    pairs += pairs2
-    un_v += un_v2
-    used = {s.bank_index for _, s in pairs}
-
-    def emit(v: VRoute, bank: Bank | None, won_days: frozenset[int], extra: list[Reason]) -> None:
-        if bank is None:
-            dep, arr, days, rs = v.dep, v.arr, v.days, []
-        else:
-            base = ut.shift_days(v.days, _day_shift(v.dep, bank.mode_dep)) if v.dep else v.days
-            days, rs = _fr24_days(base, won_days, ev, th, R.hits, frame_dep=bank.mode_dep)
-            dep, arr = bank.mode_dep, bank.mode_arr
-        d = R.vroute_decision(v, cat_change=C.UPDATE, cat_same=C.KEEP_UNPLANNED, key=key, rtype=rtype, dep=dep,
-                              arr=arr, days=days, rec=rec, ev=ev, bank=bank)
-        d.add_reason(RC.UNPLANNED_ACTIVE, state=str(ev.state))
-        for r in rs + extra:
-            d.add_reason(r.code, review=r.code == RC.WEEKDAY_DROPPED, **r.params)
-        if ev.other_ops and ev.state == S.ACTIVE:
-            d.add_reason(RC.MIXED_CARRIER, op=op, acts=ev.acts, others={f"{a}/{c}": n for a, c, n in ev.other_ops})
-        R.confidence(d, ev)
-        R.add(d)
-
-    for v, s in pairs:
-        emit(v, ev.banks[s.bank_index], won.get(s.bank_index, frozenset()), [])
-    for v in un_v:
-        hit = None
-        if not v.has_end_date and v.dep:
-            for bi, b in enumerate(ev.banks):
-                if bi not in used and _within(th.vamsys_bank_match, v.dep, v.arr, b.mode_dep, b.mode_arr):
-                    hit = (bi, b)
-                    break
-        if hit is not None:
-            used.add(hit[0])
-            R.hits["vamsys_bank_match"] += 1
-            emit(v, hit[1], hit[1].act_days or hit[1].days, [Reason(RC.VAMSYS_MATCHES_BANK, {"bank": hit[1].label})])
-        elif not ev.banks:
-            emit(v, None, frozenset(), [])
-        else:
-            d = R.retire(v, C.RETIRE_REDUNDANT, ev, RC.VAMSYS_REDUNDANT)
-            R.confidence(d, ev)
-            R.add(d)
 
 
 # =====================================================================================================================
@@ -1234,20 +613,29 @@ _UNCERTAIN_CATS = RETIRE_CATS | CREATE_CATS | {C.WATCH_PLAN, C.CHARTER, C.HOLD}
 
 def target_states_from(evidence: Mapping[RouteKey, Evidence], decisions: Iterable[Decision],
                        cfg: "Config") -> list[TargetState]:
-    """Plan 6.2 P1/P2 tiers for flight-number targets based on this build.
+    """Assign stale slot targets to P0 for the next fetch.
     P1 (uncertain): any key of the number not ACTIVE, recent actuals < carrier_change_min_acts, or a decision in
     retire/deferred/create/watch/charter/hold, or needs_review. Otherwise P2."""
     th = cfg.thresholds
     state: dict[str, str] = {}
     why: dict[str, list[str]] = defaultdict(list)
     nums: set[str] = set()
+    stale = set()
+    published = defaultdict(set)
     for d in decisions:
         if d.category in (C.AIRPORT_ADD, C.POSITIONING) or not d.target.callsign:
             continue
-        num = cfg.callsign_to_number(d.target.callsign)
+        identity = d.current or d.target
+        num = (identity.number or cfg.callsign_to_number(identity.callsign)).strip().upper()
         if not num.startswith(cfg.number_prefix):
             continue
         nums.add(num)
+        published[identity.key].add(num)
+        if any(r.code == RC.DATA_STALE for r in d.reasons) or (
+                d.category == C.WATCH_PLAN and d.slot_evidence and d.slot_evidence["status"]=="unknown"
+                and not d.slot_evidence["fresh"]):
+            stale.add(num)
+            why[num].append(str(RC.DATA_STALE))
         if d.category in _UNCERTAIN_CATS:
             why[num].append(str(d.category))
         elif d.needs_review:
@@ -1255,19 +643,18 @@ def target_states_from(evidence: Mapping[RouteKey, Evidence], decisions: Iterabl
         if d.evidence.state:
             state.setdefault(num, d.evidence.state)
     for key, ev in evidence.items():
-        num = cfg.callsign_to_number(key[1])
-        if num not in nums:
-            continue
-        if ev.state != S.ACTIVE:
-            why[num].append(str(ev.state))
-        elif ev.recent_acts < th.carrier_change_min_acts:
-            why[num].append("recent_acts<min")
-        if ev.state == S.ACTIVE:
-            state[num] = str(ev.state)
+        for num in published.get(key, {cfg.callsign_to_number(key[1])}) & nums:
+            if ev.state != S.ACTIVE:
+                why[num].append(str(ev.state))
+            elif ev.recent_acts < th.carrier_change_min_acts:
+                why[num].append("recent_acts<min")
+            if ev.state == S.ACTIVE:
+                state[num] = str(ev.state)
     out = []
     for num in sorted(nums):
         r = sorted(set(why.get(num, ())))
-        out.append(TargetState(query=num, kind=TargetKind.FLIGHT, priority=Priority.P1 if r else Priority.P2,
+        priority = Priority.P0 if num in stale else Priority.P1 if r else Priority.P2
+        out.append(TargetState(query=num, kind=TargetKind.FLIGHT, priority=priority,
                                last_state=state.get(num, ""), reason=",".join(r)))
     return out
 
@@ -1422,7 +809,8 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
         json.dumps([{"query": t.query, "kind": str(t.kind), "priority": str(t.priority),
                      "last_state": t.last_state, "reason": t.reason} for t in res.target_states],
                    ensure_ascii=False, indent=1), encoding="utf-8")
-    n_p1 = sum(1 for t in res.target_states if t.priority == Priority.P1)
+    tiers = Counter(t.priority for t in res.target_states)
+    tier_counts = f"P0={tiers[Priority.P0]}，P1={tiers[Priority.P1]}，P2={tiers[Priority.P2]}"
     if write_targets and source == "store":
         try:
             from .fr24_store import FR24Store
@@ -1432,10 +820,10 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
                     old = st.get_target(t.query, t.kind)
                     merged.append(dataclasses.replace(t, last_ok_at=old.last_ok_at if old else None))
                 n = st.upsert_targets(merged)
-            log(f"已回写抓取分级 {n} 条（P1={n_p1}，保留 last_ok_at）")
+            log(f"已回写抓取分级 {n} 条（{tier_counts}，保留 last_ok_at）")
         except Exception as e:  # noqa: BLE001
             log(f"回写抓取分级失败（忽略）：{e}")
     else:
-        log(f"抓取分级 {len(res.target_states)} 条（P1={n_p1}）写入 target_states.json（未回写 SQLite）")
+        log(f"抓取分级 {len(res.target_states)} 条（{tier_counts}）写入 target_states.json（未回写 SQLite）")
     log(f"decisions.json -> {path}")
     return run_dir

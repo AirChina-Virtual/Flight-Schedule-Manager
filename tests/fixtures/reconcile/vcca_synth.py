@@ -14,6 +14,7 @@ from vcca.evidence import build_all_evidence
 from vcca.fr24_obs import build_observations
 from vcca.models import PlanData, PlanLeg, VRoute
 from vcca.reconcile import BuildInputs, reconcile
+from vcca.slot_history import History
 from vcca.util_time import days_to_fd3, fmt_hm, parse_hhmm, shift_days
 from vcca.vamsys import VAirport, VamsysSnapshot
 
@@ -58,13 +59,17 @@ def fixture_vamsys() -> VamsysSnapshot:
                           routes=routes)
 
 
-def inputs(cfg, legs, vamsys, rows, *, search=None, fetched=()) -> BuildInputs:
+def inputs(cfg, legs, vamsys, rows, *, search=None, fetched=(), history=None) -> BuildInputs:
     plan = PlanData(rows=[{}] * len({l.src_row for l in legs}), legs=list(legs), files={})
     groups = caac.group_legs(plan.legs, dict(cfg.airport_alias))
     gaps = caac.detect_rotation_gaps(plan.legs, cfg.number_prefix)
     cao = {l.number for l in legs if cfg.is_cargo_op(l.op)} | {
         cfg.callsign_to_number(v.callsign) for v in vamsys.routes if cfg.is_cargo_op(v.op)}
-    index = build_observations(cfg, rows, cao_numbers=cao, search_index=search, fetched_numbers=fetched)
+    history = history or History()
+    # row() represents an actual successful response, but makes no negative-coverage claim.
+    history.successful.update((r["source"], r["last_seen"]) for r in rows if r.get("synthetic_batch"))
+    index = build_observations(cfg, rows, cao_numbers=cao, search_index=search, fetched_numbers=fetched,
+                               slot_history=history)
     keys = set(groups) | {v.key for v in vamsys.commercial_routes}
     ev = build_all_evidence(sorted(keys), index, cfg)
     return BuildInputs(plan=plan, groups=groups, gaps=gaps, vamsys=vamsys, index=index, evidence=ev,
@@ -98,6 +103,7 @@ def row(number, callsign, orig, dest, dep_ts, block_min=120, *, actual=True, air
         "status_live": False, "status_text": "",
         "status_generic": status or ("landed" if actual else "scheduled"),
         "source": source or (f"flight:{number}" if number else "reg:B-0001"),
+        "synthetic_batch": True, "first_seen": max(dep_ts + 86400, NOW), "last_seen": max(dep_ts + 86400, NOW),
     }
 
 

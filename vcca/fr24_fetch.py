@@ -18,8 +18,8 @@ target operator, plus one for the airline listing while an operator's page slug 
 previous list, gives one warning and leaves ``last_fleet_page_at`` unchanged (retried next run); without any list the
 registration targets are the cache-derived ones. A failure here never stops the fetch.
 
-Tiers (plan 6.2, priorities stored in the ``targets`` table; P1/P2 written back by reconcile.build):
-  P0 never fetched / last failed -> due now;  P1 uncertain -> TTL ttl_uncertain_h;  P2 -> TTL ttl_stable_h.
+Tiers (plan 6.2; priorities stored in the ``targets`` table):
+  P0 never fetched / last failed / stale slot evidence -> due now; P1 uncertain and P2 stable follow their TTLs.
   A target fetched before but never classified by a build (no state yet) is stored as P1 with an empty
   ``last_state``, so a stale cache (older than ttl_uncertain_h) is due.
 
@@ -40,7 +40,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
-from .models import Priority, TargetKind, TargetState
+from .models import Priority, ReasonCode, TargetKind, TargetState
 
 if TYPE_CHECKING:
     from .config import Config
@@ -67,7 +67,7 @@ class FetchItem:
     query: str
     kind: TargetKind
     priority: Priority
-    reason: str = ""                 # why due: 'new' | 'failed' | 'ttl_p1' | 'ttl_p2' | 'forced' | 'deep' | 'cao' | 'search'
+    reason: str = ""                 # new, failed, data_stale, ttl_p1, ttl_p2, forced, deep, cao or search
 
 
 @dataclass(slots=True)
@@ -469,7 +469,9 @@ def plan_fetch(cfg: "Config", targets: Sequence[TargetState], *, now: int | None
                 continue
             pr = t.priority if t.priority in _PRIO_RANK else Priority.P0
             if pr == Priority.P0 or not t.last_ok_at:
-                items.append(FetchItem(t.query, t.kind, Priority.P0, "failed" if t.last_ok_at else "new"))
+                why = "new" if not t.last_ok_at else (
+                    "data_stale" if ReasonCode.DATA_STALE in t.reason.split(",") else "failed")
+                items.append(FetchItem(t.query, t.kind, Priority.P0, why))
                 continue
             if kind == "flight":
                 if now - int(t.last_ok_at) >= ttl[pr]:
