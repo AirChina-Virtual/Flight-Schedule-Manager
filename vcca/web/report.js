@@ -51,7 +51,18 @@ var PROOFZH={target:"目标历史",fleet:"机队证明",mixed:"目标历史 + �
 var UZH={cutoff_unknown:"观测截止时刻未知",window_open:"当天还没结束，暂不能判断",coverage_insufficient:"抓取覆盖不完整",
  no_complete_fleet_snapshot:"缺少完整的机队名单",member_history_missing:"缺少部分机队成员的抓取记录",source_stale:"数据来源过期",
  ambiguous_assignment:"实飞归属不唯一",unresolved_flight:"附近有状态未定的航班",arrival_unknown:"实飞到达时刻未知",
- unassigned_service_flight:"当天有未归属的实飞",multiple_planned_times:"同一天有多个计划时刻"};
+ unassigned_service_flight:"当天有未归属的实飞",multiple_planned_times:"同一天有多个计划时刻",
+ target_identity_unproven:"班号与本航线的对应未经证实",target_history_missing:"缺少该班号的抓取记录"};
+function uzh(c){return UZH[c]||c;}
+/* text of a U exception: reason, plus the gap of each proof. Without fleet_reason, a coverage-type reason is the
+   fleet proof's gap; with fleet_reason, reason explains the actual flight (ambiguous / unresolved ...). */
+var UFLEET={cutoff_unknown:1,window_open:1,coverage_insufficient:1,no_complete_fleet_snapshot:1,member_history_missing:1,source_stale:1};
+function uNote(e){var main=e.reason,fr=e.fleet_reason,tr=e.target_reason,u=[];
+ if(!fr&&tr&&UFLEET[main]){fr=main;main=null;}
+ if(main!=null)u.push(uzh(main)+(e.flight?"（实飞 "+e.flight+"）":""));
+ if(fr&&fr===tr)u.push("机队证明、班号历史（"+uzh(fr)+"）");
+ else{if(fr)u.push("机队证明（"+uzh(fr)+"）");if(tr)u.push("班号历史（"+uzh(tr)+"）");}
+ return u.join("；")||"原因未知";}
 function seCls(c){return SEZH[c]?"s"+c:"sn";}
 /* 7-cell weekday bar of a table row (r.se) */
 function seBar(se){if(!se)return '<span class="muted small">—</span>';var h=[],t=[];
@@ -59,6 +70,10 @@ function seBar(se){if(!se)return '<span class="muted small">—</span>';var h=[]
  return '<span class="se" title="'+esc(t.join(" · "))+'">'+h.join("")+"</span>";}
 /* reason group of a row's reason text: up to the first bracket / colon, numbers (but not "FR24") folded to "…" */
 function rzKind(z){return String(z).split(/[（(：:]/)[0].replace(/FR24/g,"\u0001").replace(/\d+(?:[:.\/-]\d+)*/g,"…").replace(/\u0001/g,"FR24").trim()||String(z);}
+/* label of a reason code (filter option) from one of its texts: bracketed parameters dropped, then as rzKind.
+   RKZH names the codes whose text leads with a parameter (field name, fleet rule, airport) or a bare "注意". */
+var RKZH={FIELD_CHANGED:"字段需调整",FLEET_GRADE_WARNING:"机型与飞行区等级不符",FLEET_MISSING:"机队需补齐",UNRATED_AIRPORT:"机场未定级，暂按窄体池"};
+function rkLabel(c,z){return RKZH[c]||rzKind(String(z).replace(/（[^）]*）|\([^)]*\)|\[[^\]]*\]/g,""));}
 
 /* weekdays: "1.3.5.7" -> {0:1,2:1,...}; chips(cls) draws one chip per day with a class (dk dn dd da dx) */
 function fdset(s){var o={};for(var i=0;i<7;i++)if(s&&s.charAt(i)&&s.charAt(i)!==".")o[i]=1;return o;}
@@ -89,6 +104,10 @@ function mount(root,D,opts){
 opts=opts||{};
 var ROWS=D.rows,S=D.summary,M=D.meta,AP=D.airports||{},CR=D.cal_range||{},tol=CR.tol||45;
 var CATZH={};D.cats.forEach(function(c){CATZH[c.code]=c.zh;});
+/* cat_zh (newer payloads) also names the categories this run has none of */
+var CATALL={};Object.keys(D.cat_zh||{}).forEach(function(k){CATALL[k]=D.cat_zh[k];});Object.keys(CATZH).forEach(function(k){CATALL[k]=CATZH[k];});
+/* reason filter: by reason code (r.rk, index-aligned with r.rz) when the run has it, else by the reason text's group */
+var HASRK=ROWS.some(function(r){return r.rk&&r.rk.length;}),RKNAME={};
 var CSVNAME={};(D.csv||[]).forEach(function(c){if(c.key)CSVNAME[c.key]=c.name;});
 var DET=D.detail||null,detP=null,allWeeks=false,moreOpen=false,shown=PAGE,list=[];
 var st={tab:"all",q:"",op:"",ev:"",conf:"",ss:"",rz:"",chg:"",gap:"",sort:"",desc:"",sel:""};
@@ -102,10 +121,13 @@ loadCols();
 function expand(r){if(r.tgt)return r;var x=DET&&DET[r.i]||{};
  r.tgt={op:r.op,cs:r.cs,num:r.num,o:r.o,d:r.d,ty:x.ty,dep:r.dep,arr:r.arr,days:r.days,fl:x.fl,ci:x.ci,hid:x.hid,sd:x.sd,ed:x.ed};
  r.cur=x.cur;r.ev=x.ev||{};r.plan=x.plan;r.dap=x.dap;r.si=x.si;r.det=x.det;r.ra=x.ra;r.rc=x.rc||[];r.sev=x.sev||null;return r;}
-/* category names come from the backend (cats[].zh); CAT only gives colours. A category this run does not have
-   (e.g. a diff's previous category) shows its code. */
-function catName(c){return CATZH[c]||c;}
-function rzKinds(r){if(!r._rk){var o=[];r.rz.forEach(function(z){var k=rzKind(z);if(o.indexOf(k)<0)o.push(k);});r._rk=o;}return r._rk;}
+/* category names come from the backend (cats[].zh, cat_zh); CAT only gives colours. A category neither names
+   (an older run's diff) shows its code. */
+function catName(c){return CATALL[c]||c;}
+function rzKinds(r){if(!r._rk){var o=[];
+  if(HASRK)(r.rk||[]).forEach(function(c,j){if(o.indexOf(c)<0)o.push(c);if(!(c in RKNAME)&&r.rz[j]!=null)RKNAME[c]=rkLabel(c,r.rz[j]);});
+  else r.rz.forEach(function(z){var k=rzKind(z);if(o.indexOf(k)<0)o.push(k);});
+  r._rk=o;}return r._rk;}
 function catPill(r){return '<span class="pill" title="'+esc(CATZH[r.c]||r.c)+'">'+(r.c==="KEEP"?"":'<span class="dot" style="background:'+(CAT[r.c]||["","","#7a828c"])[2]+'"></span>')+esc(catName(r.c))+"</span>";}
 function city(a){return AP[a]||"";}
 function fileLink(name,label){if(!name)return "";return opts.fileUrl?'<a href="'+esc(opts.fileUrl(name))+'" download>'+esc(label||name)+"</a>":esc(label||name);}
@@ -194,7 +216,7 @@ function cselect(key,label,o,cls){if(st[key]&&!o.some(function(x){return x[0]===
 function ssOpts(){var n={};ROWS.forEach(function(r){var k=r.ss||"-";n[k]=(n[k]||0)+1;});
  return Object.keys(n).sort(function(a,b){return SSORD.indexOf(a)-SSORD.indexOf(b);}).map(function(k){return [k,SSZH[k]||k,n[k]];});}
 function rzOpts(){var n={};ROWS.forEach(function(r){rzKinds(r).forEach(function(k){n[k]=(n[k]||0)+1;});});
- return Object.keys(n).sort(function(a,b){return n[b]-n[a]||a.localeCompare(b,"zh");}).map(function(k){return [k,k,n[k]];});}
+ return Object.keys(n).sort(function(a,b){return n[b]-n[a]||a.localeCompare(b,"zh");}).map(function(k){return [k,RKNAME[k]||k,n[k]];});}
 function seLegend(){return '<span class="se-key">星期状态'+Object.keys(SEZH).map(function(c){return '<span><i class="'+seCls(c)+'"></i>'+SEZH[c]+"</span>";}).join("")+'<span><i class="sn"></i>不适用</span></span>';}
 function drawTable(){
  var nGap=ROWS.filter(function(r){return r.gap;}).length;
@@ -370,7 +392,7 @@ function slotEv(r){
  var tg=v.target;
  h.push('<dl class="kv"><dt>整段结论</dt><dd>'+esc(SVZH[v.status]||v.status)+(v.proof?" "+pz(v.proof):"")+"</dd>"+
   "<dt>FR24 时段</dt><dd>"+(v.bank?'<span class="mono">'+esc(v.bank)+"</span>，实飞 "+esc(v.bank_acts)+" 班":'<span class="muted">未找到对应时段</span>')+"</dd>"+
-  "<dt>数据新鲜度</dt><dd>"+(v.fresh?'<span class="pill ok">新鲜</span>':'<span class="pill warn">不新鲜</span>')+' <span class="muted">最近抓取</span> <span class="mono">'+esc(v.last_fetch||"—")+"</span></dd>"+
+  "<dt>数据新鲜度</dt><dd>"+(!v.last_fetch?'<span class="pill">没有可归属的抓取来源</span>':(v.fresh?'<span class="pill ok">新鲜</span>':'<span class="pill warn">不新鲜</span>')+' <span class="muted">最近抓取</span> <span class="mono">'+esc(v.last_fetch)+"</span>")+"</dd>"+
   (tg?"<dt>新目标时段</dt><dd class=\"mono\">"+esc(tg.dep)+"–"+esc(tg.arr)+'</dd>':"")+
   "<dt>观测范围</dt><dd>"+(v.week0?'<span class="mono">'+esc(v.week0)+"</span> 起 "+esc(nw)+" 周（UTC）":"—")+"</dd></dl>");
  if(!wds.length)return h.join("")+'<div class="muted" style="margin-top:6px">没有适用的星期</div>';
@@ -380,7 +402,7 @@ function slotEv(r){
  /* notes of the exception days, grouped by text */
  var ex={},notes={},order=[];
  (v.exceptions||[]).forEach(function(e){var k=e.weekday+"_"+e.week,t;
-  if(e.reason!=null)t="不能判断："+(UZH[e.reason]||e.reason)+(e.flight?"（实飞 "+e.flight+"）":"");
+  if("reason" in e||e.target_reason||e.fleet_reason)t="不能判断："+uNote(e);
   else if(e.covered_by)t="由其他库行承接："+e.covered_by.map(function(c){return "ID "+(c.vroute_id||"—")+(c.flight?" 实飞 "+c.flight:"");}).join("；");
   else if(e.flight||e.bank)t="偏时：实飞 "+(e.flight||"—")+" 归入时段 "+(e.bank||"—");
   else t=JSON.stringify(e);

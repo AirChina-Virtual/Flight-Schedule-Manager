@@ -388,7 +388,7 @@ function drawOverview(P,d,runs,latest,sum_,tok){
  $("#todo").innerHTML=T.join("")||'<div class="todo-i ok"><span class="ti">'+icon("check","bold")+"</span><div><b>没有待处理事项</b></div></div>";
  /* ----- latest result ----- */
  var L=$("#latest");
- if(latest){var counts=latest.counts||{},keys=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];}),total=sum(counts),cat=function(k){return R.CAT[k]||[k,k,"#7a828c"];};
+ if(latest){var counts=latest.counts||{},keys=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];}),total=sum(counts),zh=latest.cat_zh||{},cat=function(k){var c=R.CAT[k]||[k,k,"#7a828c"];return zh[k]?[c[0],zh[k],c[2]]:c;};
   L.innerHTML='<div class="row between">'+h2("最近一次结果","Latest result")+'<span class="muted mono small">'+utcText(utcMs(latest.name))+' UTC</span><span class="sp"></span><a class="btn sm" href="'+runHref(latest.name)+'">打开结果</a></div>'+
    '<div class="stats"><div><span>航线总数</span><b class="mono">'+num(total)+'</b></div><div class="'+(review?"warn":"")+'"><span>待确认</span><b class="mono">'+num(review)+'</b></div><div><span>CSV 导入行</span><b class="mono">'+num(sum(latest.csv_counts))+'</b></div><div><span>核对</span><b class="'+(latest.closure_ok?"okc":"errc")+'">'+(latest.closure_ok?"通过":"不平")+"</b></div></div>"+
    '<div class="catbar" role="img" aria-label="各类结论占比">'+keys.map(function(k){return '<i style="flex:'+counts[k]+' 1 0;background:'+cat(k)[2]+'" title="'+esc(cat(k)[1])+" "+counts[k]+'"></i>';}).join("")+"</div><ul class=\"cats\">"+
