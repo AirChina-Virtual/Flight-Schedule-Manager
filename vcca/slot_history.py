@@ -1,0 +1,150 @@
+"""Read-only evidence about FR24 query coverage. A recent fetch and a covered day are separate facts."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Iterable, NamedTuple
+
+DAY = 86400
+
+
+def wrong_target(row, kind, query):
+    identity = row.get("registration" if kind == "reg" else "number")
+    return bool(identity and identity != query)
+
+
+def departure_bound(rows: Iterable[dict], at: int) -> int | None:
+    """Oldest dated, already-due departure on a known history page. An undatable item breaks the boundary."""
+    oldest = None
+    for row in rows:
+        ts = row.get("real_dep") or row.get("sched_dep")
+        if not ts or ts <= 0:
+            return None
+        if ts <= at:
+            oldest = ts if oldest is None else min(oldest, ts)
+    return oldest
+
+
+def union(intervals):
+    out = []
+    for a, b in sorted(intervals):
+        if out and a <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        elif a <= b:
+            out.append((a, b))
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class FleetSnapshot:
+    at: int
+    total: int | None
+    regs: frozenset[str]
+
+    @property
+    def complete(self):
+        return bool(self.regs) and self.total == len(self.regs)
+
+
+class Receipt(NamedTuple):
+    dep: int
+    callsign: str | None
+    orig: str | None
+    dest: str | None
+    source: str
+    at: int
+    arr: int | None
+    reg: str | None
+    number: str | None
+
+
+@dataclass(slots=True)
+class History:
+    latest: dict[str, int] = field(default_factory=dict)
+    intervals: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    successful: set[tuple[str, int]] = field(default_factory=set)
+    snapshots: dict[str, list[FleetSnapshot]] = field(default_factory=dict)
+    receipts: dict[str, Receipt] = field(default_factory=dict)
+    # Explicit, service-date-valid attestations of COMPLETE operating identities. The current FR24
+    # flight-number endpoint does not supply these: neither a matching number nor an empty page qualifies.
+    targets: dict[tuple[tuple, int], tuple[str, ...]] = field(default_factory=dict)
+
+    def proof(self, sources, start, end, cutoff, fresh_days):
+        if not sources or any(s not in self.latest for s in sources):
+            return None, False
+        last = min(self.latest[s] for s in sources)
+        ok = last >= cutoff - fresh_days * DAY and end <= cutoff and all(
+            any(a <= start and b >= end for a, b in self.intervals.get(s, ())) for s in sources)
+        return last, ok
+
+    def positive_at(self, row):
+        rid, source, at = row.get("id"), row.get("source"), row.get("last_seen")
+        receipt = self.receipts.get(rid)
+        if receipt:
+            if receipt[:4] == self.signature(row) and (receipt.source, receipt.at) in self.successful:
+                return receipt.at
+            return None
+        # A legacy row seen only once can't have inherited a real departure from an older batch.
+        if at and at == row.get("first_seen") and (source, at) in self.successful:
+            return at
+        return None
+
+    @staticmethod
+    def signature(row):
+        return (row.get("real_dep"), row.get("callsign"),
+                row.get("origin_icao") or row.get("origin_iata"), row.get("dest_icao") or row.get("dest_iata"))
+
+
+def read_history(db, rows):
+    """Never migrate or write. Old rows are usable only when the exact, unique homepage batch survived."""
+    h = History()
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    columns = {r[1] for r in db.execute("PRAGMA table_info(fetch_log)")}
+    migrated = {"oldest_dep_ts", "has_more"} <= columns
+    mark = db.execute("SELECT value FROM meta WHERE key='slot_legacy_fetch_id'").fetchone() if migrated else None
+    legacy_end = int(mark[0]) if mark else 0
+    bounds = "oldest_dep_ts" if migrated else "NULL"
+    excluded = ({r[0] for r in db.execute("SELECT id FROM slot_unverified_fetch")}
+                if "slot_unverified_fetch" in tables else set())
+    batches, spans = {}, defaultdict(list)
+    for i, k, q, at, sc, n, err, oldest in db.execute(
+            f"SELECT id,kind,query,fetched_at,http_status,rows,error,{bounds} FROM fetch_log"):
+        source = f"{k}:{q}"
+        old = not migrated or i <= legacy_end
+        batch = (source, at)
+        success = not err and sc is not None and 200 <= sc < 300 and i not in excluded
+        if old and k in ("flight", "reg"):
+            # Same target and second twice cannot be split into the two original responses.
+            batches[batch] = n if success and batch not in batches else 0
+        if not success or old and not n:
+            continue
+        h.successful.add(batch)
+        h.latest[source] = max(at, h.latest.get(source, 0))
+        if k in ("flight", "reg") and n and oldest and 0 < oldest <= at:
+            spans[source].append((oldest, at))
+    counts, earliest = defaultdict(int), {}
+    for r in rows:
+        batch = (r.get("source"), r.get("last_seen"))
+        if batches.get(batch):
+            counts[batch] += 1  # store rows are distinct by fr24_id
+            dep = r.get("real_dep") or r.get("sched_dep")
+            kind, query = batch[0].split(":", 1)
+            if (not dep or r.get("first_seen") != batch[1] or wrong_target(r, kind, query)):
+                # SQLite merges non-null fields across fetches. Only fields originating in
+                # this one identifiable batch can establish its lower boundary.
+                batches[batch] = 0
+            elif 0 < dep <= batch[1]:
+                earliest[batch] = min(dep, earliest.get(batch, dep))
+    for batch, lower in earliest.items():
+        if counts[batch] == batches[batch]:
+            source, at = batch
+            spans[source].append((lower, at))
+    h.intervals = {s: union(xs) for s, xs in spans.items()}
+    if "fleet_page_snapshots" in tables:
+        import json
+        for op, at, total, regs in db.execute("SELECT op,fetched_at,total,regs FROM fleet_page_snapshots ORDER BY fetched_at"):
+            h.snapshots.setdefault(op, []).append(FleetSnapshot(at, total, frozenset(json.loads(regs))))
+    if "slot_actual_receipts" in tables:
+        h.receipts = {r[0]: Receipt(*r[1:]) for r in db.execute(
+            "SELECT fr24_id,real_dep,callsign,orig,dest,source,fetched_at,real_arr,reg,number FROM slot_actual_receipts")}
+    return h

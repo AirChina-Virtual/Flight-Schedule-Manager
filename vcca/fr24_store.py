@@ -164,7 +164,7 @@ class FR24Store:
     """Thin DAO over fr24_cache.db. Use as a context manager. ``readonly=True`` opens with mode=ro
     (status/build); fetch opens read-write."""
 
-    def __init__(self, db_path: Path, *, readonly: bool = False):
+    def __init__(self, db_path: Path, *, readonly: bool = False, init_schema: bool = True):
         self.db_path = Path(db_path)
         self.readonly = readonly
         if readonly:
@@ -178,16 +178,33 @@ class FR24Store:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.row_factory = sqlite3.Row
-        if not readonly:
+        if not readonly and init_schema:
             self.init_schema()
 
     @classmethod
-    def open(cls, cfg: "Config", *, readonly: bool = False) -> "FR24Store":
+    def open(cls, cfg: "Config", *, readonly: bool = False, init_schema: bool = True) -> "FR24Store":
         """Open ``cfg.cache_db`` (creating schema when writable)."""
-        return cls(cfg.cache_db, readonly=readonly)
+        return cls(cfg.cache_db, readonly=readonly, init_schema=init_schema)
 
     def init_schema(self) -> None:
         self.conn.executescript(_SCHEMA)
+        self._begin()
+        try:
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(fetch_log)")}
+            if "oldest_dep_ts" not in cols:
+                self.set_meta("slot_legacy_fetch_id", str(self.conn.execute("SELECT coalesce(max(id),0) FROM fetch_log").fetchone()[0]))
+                self.conn.execute("ALTER TABLE fetch_log ADD COLUMN oldest_dep_ts INTEGER")
+            if "has_more" not in cols:
+                self.conn.execute("ALTER TABLE fetch_log ADD COLUMN has_more INTEGER")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS fleet_page_snapshots(op TEXT, fetched_at INTEGER, total INTEGER, regs TEXT)")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS slot_unverified_fetch(id INTEGER PRIMARY KEY)")
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS slot_actual_receipts(fr24_id TEXT PRIMARY KEY, real_dep INTEGER,
+                               callsign TEXT, orig TEXT, dest TEXT, source TEXT, fetched_at INTEGER,
+                               real_arr INTEGER, reg TEXT, number TEXT)""")
+            self._commit()
+        except BaseException:
+            self._rollback()
+            raise
         if self.get_meta("schema_version") is None:
             self.set_meta("schema_version", str(SCHEMA_VERSION))
 
@@ -205,7 +222,7 @@ class FR24Store:
             pass
 
     # ---- flight rows
-    def upsert_rows(self, rows: Iterable[dict[str, Any]], *, source: str, seen_at: int) -> UpsertStats:
+    def upsert_rows(self, rows: Iterable[dict[str, Any]], *, source: str, seen_at: int, fetch_result=None) -> UpsertStats:
         """Insert/update FlightRows (keys per fr24_client.ROW_KEYS). Newer non-null values win; first_seen kept.
         One transaction per call (per fetch result), committed before returning."""
         stats = UpsertStats()
@@ -221,6 +238,12 @@ class FR24Store:
                     batch = {}
             if batch:
                 stats.add(self._upsert_batch(batch, source, int(seen_at)))
+            if fetch_result is not None:
+                p = fetch_result
+                kind, query = source.split(":", 1)
+                self.log_fetch(query, kind, seen_at, p.http_status, len(p.rows), oldest_dep_ts=p.oldest_dep_ts,
+                               has_more=p.has_more, history_page_ok=p.history_page_ok)
+                self.record_actual_receipts(p.rows, source, seen_at)
             self._commit()
         except BaseException:
             self._rollback()
@@ -313,9 +336,37 @@ class FR24Store:
 
     # ---- fetch log
     def log_fetch(self, query: str, kind: str, fetched_at: int, http_status: int | None, rows: int,
-                  error: str | None = None) -> None:
-        self.conn.execute("INSERT INTO fetch_log(query, kind, fetched_at, http_status, rows, error) VALUES (?,?,?,?,?,?)",
-                          (str(query), str(kind), int(fetched_at), http_status, int(rows), error))
+                  error: str | None = None, *, oldest_dep_ts: int | None = None, has_more: bool | None = None,
+                  history_page_ok: bool = True) -> None:
+        log = self.conn.execute("INSERT INTO fetch_log(query,kind,fetched_at,http_status,rows,error,oldest_dep_ts,has_more)"
+                          " VALUES (?,?,?,?,?,?,?,?)", (str(query), str(kind), int(fetched_at), http_status, int(rows),
+                                                       error, oldest_dep_ts, has_more))
+        if not history_page_ok:
+            self.conn.execute("INSERT INTO slot_unverified_fetch VALUES (?)", (log.lastrowid,))
+
+    def record_fleet_page(self, op, at, total, regs):
+        self.conn.execute("INSERT INTO fleet_page_snapshots VALUES (?,?,?,?)", (op, at, total, json.dumps(sorted(set(regs)))))
+
+    def record_actual_receipts(self, rows, source, at):
+        # upsert_rows coalesces missing fields. A later schedule-only sighting must not refresh an older actual.
+        same_flight = "(old.real_dep,old.callsign,old.orig,old.dest) = (excluded.real_dep,excluded.callsign,excluded.orig,excluded.dest)"
+        self.conn.executemany(f"""INSERT INTO slot_actual_receipts AS old VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(fr24_id) DO UPDATE SET real_dep=excluded.real_dep,callsign=excluded.callsign,
+            orig=excluded.orig,dest=excluded.dest,source=excluded.source,fetched_at=excluded.fetched_at,
+            real_arr=coalesce(excluded.real_arr, CASE WHEN {same_flight} THEN old.real_arr END),
+            reg=coalesce(excluded.reg, CASE WHEN {same_flight} THEN old.reg END),number=excluded.number
+            WHERE excluded.fetched_at >= old.fetched_at AND
+                (old.callsign IS NULL OR old.orig IS NULL OR old.dest IS NULL
+                 OR (excluded.callsign IS NOT NULL AND excluded.orig IS NOT NULL AND excluded.dest IS NOT NULL)
+                 OR excluded.real_dep != old.real_dep OR excluded.callsign != old.callsign
+                 OR excluded.orig != old.orig OR excluded.dest != old.dest)""",
+            ((r.get("id") or synthetic_id(r), r["real_dep"], r.get("callsign") or None,
+              r.get("origin_icao") or r.get("origin_iata") or None, r.get("dest_icao") or r.get("dest_iata") or None,
+              source, at, r.get("real_arr"), r.get("registration"), r.get("number")) for r in rows if r.get("real_dep")))
+
+    def read_slot_history(self, rows):
+        from .slot_history import read_history
+        return read_history(self.conn, rows)
 
     def last_fetch(self, query: str, kind: str) -> dict[str, Any] | None:
         r = self.conn.execute("SELECT * FROM fetch_log WHERE query=? AND kind=? ORDER BY fetched_at DESC, id DESC LIMIT 1",

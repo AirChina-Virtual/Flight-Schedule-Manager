@@ -44,7 +44,7 @@ HTML_NAME = "report.html"
 REPORT_FILE = "report.json.gz"                 # payload without the per-row detail
 DETAIL_FILE = "report_detail.json.gz"          # [detail of row i, ...]
 #: bump when the payload changes: older report files are then rewritten on first view
-REPORT_VERSION = 4
+REPORT_VERSION = 5
 
 #: reasons of the "去回程缺失" filter (a rotation with one leg missing from the plan)
 ROTATION_CODES = (ReasonCode.ROTATION_GAP_LEG, ReasonCode.HOLD_ROTATION_GAP_BLIND)
@@ -238,6 +238,11 @@ def _row(i: int, d: Decision, fleet_label, csv_target: str) -> tuple[dict[str, A
         "plan": plan, "dap": d.depends_on_airports, "si": d.slot_index,
         "det": {k: v for k, v in det.items() if k not in ("plan_dep", "plan_arr", "plan_days")},
     }
+    if d.slot_evidence is not None:
+        se = d.slot_evidence
+        r["se"] = "".join(se["days"].get(str(w), {}).get("s", ".") for w in range(7))
+        r["ss"] = se["status"][0]
+        x["sev"] = se
     return r, x
 
 

@@ -251,6 +251,8 @@ class Thresholds:
     real_time_round_min: int = 5
     never_flown_lookback_days: int = 365
     rotation_gap_add_min_acts: int = 1
+    absent_min_weeks: int = 3
+    fresh_max_days: int = 8
 
     def as_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -778,6 +780,8 @@ def _build_thresholds(user: dict, errs: list[str], warns: list[str]) -> Threshol
     th = Thresholds(**kw)
     if th.recent_window_days < 1:
         errs.append("[thresholds] recent_window_days 必须 >= 1")
+    if th.absent_min_weeks < 1:
+        errs.append("[thresholds] absent_min_weeks 必须 >= 1")
     if th.real_time_round_min < 1:
         errs.append("[thresholds] real_time_round_min 必须 >= 1")
     return th

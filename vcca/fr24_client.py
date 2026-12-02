@@ -101,6 +101,9 @@ class FetchResult:
     more: bool = False               # FR24 reports more pages
     fetched_at: int = 0              # epoch seconds
     error: str | None = None
+    oldest_dep_ts: int | None = None     # reliable first-page boundary, never a claim of actual flight
+    has_more: bool | None = None         # literal response flag; legacy .more stays boolean
+    history_page_ok: bool = True         # C4-only provenance; does not alter scheduler success
 
     @property
     def ok(self) -> bool:
@@ -263,6 +266,13 @@ def parse_airline_directory(body: bytes) -> dict[str, str]:
     return {icao: slug for icao, (_, slug) in best.items()}
 
 
+class FleetPage(dict[str, str]):
+    """The existing registration mapping, with the count advertised by this response."""
+    def __init__(self, aircraft, total):
+        super().__init__(aircraft)
+        self.total = total
+
+
 def parse_fleet_page(body: bytes, icao: str) -> dict[str, str]:
     """Fleet page of operator ``icao`` -> {registration: aircraft type code ('' when absent)}."""
     props = page_props(body)
@@ -288,7 +298,7 @@ def parse_fleet_page(body: bytes, icao: str) -> dict[str, str]:
     total = fleet.get("total")
     if isinstance(total, int) and len(out) < total * FLEET_MIN_COMPLETE:
         raise FR24ParseError(f"机队列表不完整（{len(out)}/{total}）")
-    return out
+    return FleetPage(out, total if type(total) is int else None)
 
 
 def _retry_after(resp: Any) -> float | None:
@@ -508,8 +518,19 @@ class FR24Client:
         if not isinstance(items, list):
             raise FR24Error(f"flight/list {kind}={q}: 意外的响应结构", sc)
         rows = [normalize_flight_list_item(it) for it in items if isinstance(it, dict)]
-        more = bool((res.get("page") or {}).get("more"))
-        return FetchResult(query=q, kind=kind, http_status=sc, rows=rows, more=more, fetched_at=int(time.time()))
+        from .slot_history import departure_bound, wrong_target
+        paging = res.get("page") or {}
+        flag = paging.get("more")
+        at = int(time.time())
+        first = (page == 1 and paging.get("current", 1) in (1, "1") and isinstance(res.get("data"), list)
+                 and len(rows) == len(items) and not any(wrong_target(r, kind, q) for r in rows))
+        order = [r.get("sched_dep") or r.get("real_dep") for r in rows]
+        dated = [t for t in order if t]
+        continuous = all(newer >= older for newer, older in zip(dated, dated[1:]))
+        return FetchResult(query=q, kind=kind, http_status=sc, rows=rows, more=bool(flag), fetched_at=at,
+                           oldest_dep_ts=departure_bound(rows, at) if first and continuous else None,
+                           has_more=bool(flag) if type(flag) in (bool, int) and flag in (0, 1) else None,
+                           history_page_ok=first)
 
     def _airport_payload(self, code: str, page: int, limit: int) -> tuple[int, dict]:
         url = self._Core.api_airport_data_url

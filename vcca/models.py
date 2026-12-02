@@ -322,6 +322,7 @@ class PlanSlot:
     fd19: str
     src_refs: tuple[str, ...]  # contributing PlanLeg.src_ref
     single_day: bool = False   # built from single-day (FD23==FD24) legs
+    source_legs: tuple[PlanLeg, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def fd3(self) -> str:
@@ -721,6 +722,7 @@ class Decision:
     depends_on_airports: list[str] = field(default_factory=list)
     slot_index: str = ""                                    # e.g. '1/2' within its group
     details: dict[str, Any] = field(default_factory=dict)   # category-specific extras (JSON-able)
+    slot_evidence: dict[str, Any] | None = None              # frozen C4 snapshot; absent on old runs / airports
 
     @property
     def csv_file(self) -> str | None:
@@ -751,6 +753,7 @@ class Decision:
             "depends_on_airports": list(self.depends_on_airports),
             "slot_index": self.slot_index,
             "details": _jsonable(self.details),
+            "slot_evidence": self.slot_evidence,
         }
 
     @classmethod
@@ -771,6 +774,7 @@ class Decision:
             depends_on_airports=list(d.get("depends_on_airports") or []),
             slot_index=d.get("slot_index") or "",
             details=dict(d.get("details") or {}),
+            slot_evidence=d.get("slot_evidence"),
         )
 
 
@@ -801,6 +805,8 @@ class RunMeta:
     airport_aliases: list[dict] = field(default_factory=list)
     alias_conflicts: list[dict] = field(default_factory=list)
     alias_route_counts: dict[str, int] = field(default_factory=dict)
+    slot_cutoff_ts: int | None = None
+    plan_tz_offset_min: int | None = None
 
     def to_dict(self) -> dict:
         return _jsonable(dataclasses.asdict(self))

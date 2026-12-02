@@ -352,6 +352,7 @@ def refresh_fleet_pages(cfg: "Config", store: "FR24Store", client: "FR24Client",
         res.counts[op] = len(aircraft)
         lists[op] = {"fetched_at": int(now_fn()), "aircraft": aircraft}
         store.set_meta(META_FLEET_LISTS, json.dumps(lists, separators=(",", ":")))
+        store.record_fleet_page(op, lists[op]["fetched_at"], getattr(aircraft, "total", None), aircraft)
 
     after = set(fleet_page_regs(cfg, store))
     res.added = sorted(after - before)
@@ -609,10 +610,10 @@ def run_fetch(cfg: "Config", store: "FR24Store", client: "FR24Client", fetch_pla
                     store.log_fetch(item.query, kind, at, 200, len(result.get("schedule") or []), None)
                 else:
                     rows = result.rows
-                    st = store.upsert_rows(rows, source=f"{kind}:{item.query}", seen_at=result.fetched_at or at)
+                    st = store.upsert_rows(rows, source=f"{kind}:{item.query}", seen_at=result.fetched_at or at,
+                                           fetch_result=result)
                     rep.rows_inserted += st.inserted
                     rep.rows_updated += st.updated
-                    store.log_fetch(item.query, kind, result.fetched_at or at, result.http_status, len(rows), None)
                     update_target(item, result.fetched_at or at, failed=False)
                     disc = discover_from_rows(cfg, rows)
                     new_numbers |= {n for n in disc.numbers if n not in known_numbers}

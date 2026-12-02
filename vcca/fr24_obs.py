@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from .models import Obs, RouteKey
+from .slot_history import History
+from .slot_inputs import Facts, collect_facts
 
 if TYPE_CHECKING:
     from .config import Config
@@ -100,6 +102,7 @@ class ObsIndex:
     number_prefix: str = "CA"
     search_numbers: frozenset[str] = frozenset()        # numbers/callsigns known only from the search index
     alias_routes: dict[str, set[RouteKey]] = field(default_factory=dict)
+    slot_facts: Facts = field(default_factory=Facts)
 
     def number_of(self, o: Obs) -> str:
         """Published number, else derived from the callsign (callsign-first matching)."""
@@ -291,7 +294,8 @@ def _ordered(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_numbers: Iterable[str],
                        iata_to_icao: Mapping[str, str] | None = None,
                        search_index: Mapping[str, Any] | None = None,
-                       fetched_numbers: Iterable[str] = (), fetched_callsigns: Iterable[str] = ()) -> ObsIndex:
+                       fetched_numbers: Iterable[str] = (), fetched_callsigns: Iterable[str] = (),
+                       slot_history: History | None = None) -> ObsIndex:
     """Rows -> ObsIndex: attribute, filter, dedup, normalise airports, set window/is_recent/is_current_sched."""
     rows = _ordered(rows)
     i2i = build_iata_to_icao(rows, iata_to_icao)
@@ -411,4 +415,5 @@ def build_observations(cfg: "Config", rows: Iterable[Mapping[str, Any]], *, cao_
     si = search_index or {}
     idx.search_numbers = frozenset(_u(k) for k in (si.get("by_flight") or {})) | frozenset(
         _u(k) for k in (si.get("by_callsign") or {}))
+    idx.slot_facts = collect_facts(cfg, rows, i2i, slot_history or History())
     return idx

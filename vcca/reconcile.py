@@ -220,7 +220,7 @@ def _plan_slots_with_fd5(cfg: "Config", legs, ev: Evidence | None) -> tuple[list
     """Raw plan slots (identical UTC dep/arr merged) after the FD5-as-UTC check against FR24 banks."""
     days: dict[tuple[str, str], set[int]] = defaultdict(set)
     ref: dict[tuple[str, str], Any] = {}
-    refs: dict[tuple[str, str], list[str]] = defaultdict(list)
+    sources: dict[tuple[str, str], list] = defaultdict(list)
     fd5: dict[tuple[str, str], str] = {}
     for l in legs:
         dep, arr, ds = l.utc_dep, l.utc_arr, l.utc_days
@@ -232,13 +232,14 @@ def _plan_slots_with_fd5(cfg: "Config", legs, ev: Evidence | None) -> tuple[list
         k = (dep, arr)
         days[k] |= ds
         ref[k] = l
-        refs[k].append(l.src_ref)
+        sources[k].append(l)
     out = []
     for k in sorted(days):
         l = ref[k]
         out.append(PlanSlot(dep=k[0], arr=k[1], days=frozenset(days[k]),
                             bjt=f"{l.bjt_days_label} {l.bjt_dep}-{l.bjt_arr}", fd2=l.fd2, fd19=l.fd19,
-                            src_refs=tuple(refs[k]), single_day=l.single_day))
+                            src_refs=tuple(x.src_ref for x in sources[k]), single_day=l.single_day,
+                            source_legs=tuple(sources[k])))
     return out, fd5
 
 
@@ -670,6 +671,8 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     now_dt = ut.ts_to_dt(now) if now is not None else _dt.datetime.now(ut.UTC)
     eff = cfg.effective_time(now_dt)
     R = _R(cfg, vamsys, evidence, index, eff)
+    # Keep the actual per-slot pairing. Decision.plan_refs may instead describe the whole plan group.
+    bindings, unused = {}, []
     th = cfg.thresholds
     comm = vamsys.commercial_routes
     v_by_key: dict[RouteKey, list[VRoute]] = defaultdict(list)
@@ -702,6 +705,8 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
                              evidence=EvidenceSummary.from_evidence(ev))
                 d.add_reason(RC.SINGLE_DAY_IGNORED, why=f"本季实飞{ev.acts}班<{th.single_day_promote_acts}")
                 d.details["single_day"] = True
+                bindings[id(d)] = g.raw_slots[:1]
+                unused.extend((rk, rk, [p]) for p in g.raw_slots[1:])
                 R.confidence(d, ev)
                 R.add(d)
                 continue
@@ -751,6 +756,7 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
         rec = R.rec(op, orig, dest, rtype, fd2=g.fd2_codes, ev=ev, vfleets=vfleets)
 
         def slot_reasons(d: Decision, s: CalibratedSlot) -> None:
+            bindings[id(d)] = s.subslots
             for r in s.reasons:
                 d.add_reason(r.code, review=r.code in s.review_flags, **r.params)
 
@@ -801,8 +807,15 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
             continue
 
         if not confirmed:
+            # The legacy action retires/defer all candidates without pairing. Align its evidence
+            # only, with the same live-ID-first rule used for confirmed schedules below.
+            pairs, _, rest = pair_slots(cfg, [v for v in v_cands if not v.has_end_date], slots)
+            ending_pairs, _, rest = pair_slots(cfg, [v for v in v_cands if v.has_end_date], rest)
+            paired = {v.id: s.subslots for v,s in pairs + ending_pairs}
+            unused.extend((tk, rk, s.subslots) for s in rest if s.subslots)
             for v in v_cands:
                 d = R.retire(v, C.RETIRE_DEFERRED, ev, RC.DEFERRED_PLAN_NOT_FLOWN, state=str(ev.state))
+                bindings[id(d)] = paired.get(v.id, ())
                 d.group_key, d.plan_refs = rk, refs
                 notes(d)
                 R.confidence(d, ev)
@@ -1075,6 +1088,7 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
         vamsys_revision=vamsys.revision, vamsys_storage_revision=vamsys.storage_revision,
         vamsys_routes=len(vamsys.routes), vamsys_commercial_routes=len(comm),
         fr24_rows=len(index.obs), fr24_latest_ts=index.latest_ts,
+        slot_cutoff_ts=index.slot_facts.cutoff, plan_tz_offset_min=cfg.plan_tz_offset_min,
         thresholds={**{k: (list(map(list, v)) if k == "bank_merge" else (list(v) if isinstance(v, tuple) else v))
                        for k, v in th.as_dict().items()}, "weekday_drop_min_coverage": _drop_coverage(th)},
         threshold_hits=dict(sorted(R.hits.items())), counts=dict(sorted(counts.items())),
@@ -1084,6 +1098,8 @@ def reconcile(cfg: "Config", plan: PlanData, groups: Mapping[RouteKey, PlanGroup
     )
     res = BuildResult(decisions=decisions, meta=meta, threshold_hits=R.hits, warnings=list(R.warnings))
     res.target_states = target_states_from(R.ev_cache, decisions, cfg)
+    from .slot_inputs import attach
+    attach(cfg, decisions, groups, bindings, unused, index.slot_facts)
     return res
 
 
@@ -1265,6 +1281,7 @@ def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[dict], dict[str, An
         try:
             from .fr24_store import FR24Store
             with FR24Store.open(cfg, readonly=True) as st:
+                st.conn.execute("BEGIN")  # flight rows and the logs/snapshots proving their coverage must agree
                 n = st.count_rows()
                 try:
                     catalog = st.airport_catalog()
@@ -1275,6 +1292,10 @@ def _load_fr24_rows(cfg: "Config", log: LogFn) -> tuple[list[dict], dict[str, An
                     rows = list(st.iter_rows())
                     extras: dict[str, Any] = {"search_index": st.search_index() or {}, "fetched_numbers": set(),
                                               "last_fetch": "", "catalog": catalog}
+                    try:
+                        extras["slot_history"] = st.read_slot_history(rows)
+                    except (sqlite3.Error, ValueError, TypeError) as e:
+                        log(f"FR24 时段覆盖记录不可用，保留航班记录，不使用该库作负证：{e}")
                     try:
                         extras["fetched_numbers"] = {t.query for t in st.iter_targets(TargetKind.FLIGHT) if t.last_ok_at}
                         stt = st.stats(cfg)
@@ -1332,6 +1353,7 @@ def load_inputs(cfg: "Config", log: LogFn = print) -> BuildInputs:
     cao |= {cfg.callsign_to_number(v.callsign) for v in vam.routes if cfg.is_cargo_op(v.op)}
     index = build_observations(cfg, rows, cao_numbers=cao, iata_to_icao=catalog.iata_to_icao if catalog else None,
                                search_index=extras.get("search_index"),
+                               slot_history=extras.get("slot_history"),
                                fetched_numbers=extras.get("fetched_numbers") or ())
     del rows                    # the raw rows (the largest object of a build) are not needed past this point
     n_season = sum(1 for o in index.obs if o.window == "season")
@@ -1400,7 +1422,7 @@ def build(cfg: "Config", *, run_dir: Path | None = None, log: LogFn = print, wri
     if write_targets and inp.source == "store":
         try:
             from .fr24_store import FR24Store
-            with FR24Store.open(cfg) as st:
+            with FR24Store.open(cfg, init_schema=False) as st:
                 merged = []
                 for t in res.target_states:
                     old = st.get_target(t.query, t.kind)

@@ -210,18 +210,19 @@ def build_slots(legs: Sequence[PlanLeg]) -> list[PlanSlot]:
     Raw plan only: no FR24 calibration and no FD5-as-UTC correction (that is reconcile's job)."""
     days: dict[tuple[str, str], set[int]] = defaultdict(set)
     ref: dict[tuple[str, str], PlanLeg] = {}
-    refs: dict[tuple[str, str], list[str]] = defaultdict(list)
+    sources: dict[tuple[str, str], list[PlanLeg]] = defaultdict(list)
     for l in legs:
         k = (l.utc_dep, l.utc_arr)
         days[k] |= l.utc_days
         ref[k] = l
-        refs[k].append(l.src_ref)
+        sources[k].append(l)
     out = []
     for k in sorted(days):
         l = ref[k]
         out.append(PlanSlot(dep=k[0], arr=k[1], days=frozenset(days[k]),
                             bjt=f"{l.bjt_days_label} {l.bjt_dep}-{l.bjt_arr}", fd2=l.fd2, fd19=l.fd19,
-                            src_refs=tuple(refs[k]), single_day=all(x.single_day for x in legs if (x.utc_dep, x.utc_arr) == k)))
+                            src_refs=tuple(x.src_ref for x in sources[k]), single_day=all(x.single_day for x in sources[k]),
+                            source_legs=tuple(sources[k])))
     return out
 
 
