@@ -43,6 +43,22 @@ var CAT={KEEP:["与 VAMSYS 一致","与 VAMSYS 一致","#aab3bf"],UPDATE:["调�
 var EV={active:"在飞",sched_only:"仅排班",stale_sched:"排班过期",carrier_changed:"换承运",route_changed:"改飞航段",
  stopped_pre_season:"季前停飞",never_flown:"未见执飞",no_data:"无数据"};
 var CONF={high:"高",medium:"中",low:"低"};
+/* slot evidence (判定逻辑优化 §4 C4): weekday / day codes, whole-slot status (row ss = its first letter), proof sources */
+var SEZH={F:"在飞",D:"重复",M:"偏时",A:"未执行",S:"季中停飞",U:"不能判断"},SSORD="fdmasu-";
+var SSZH={f:"在飞",d:"重复",m:"偏时",a:"未执行",s:"季中停飞",u:"不能判断","-":"无时段证据"};
+var SVZH={flown:"在飞",duplicate:"重复",moved:"偏时",absent:"未执行",stopped:"季中停飞",unknown:"不能判断"};
+var PROOFZH={target:"目标历史",fleet:"机队证明",mixed:"目标历史 + 机队证明",t:"目标历史",f:"机队证明"};
+var UZH={cutoff_unknown:"观测截止时刻未知",window_open:"当天还没结束，暂不能判断",coverage_insufficient:"抓取覆盖不完整",
+ no_complete_fleet_snapshot:"缺少完整的机队名单",member_history_missing:"缺少部分机队成员的抓取记录",source_stale:"数据来源过期",
+ ambiguous_assignment:"实飞归属不唯一",unresolved_flight:"附近有状态未定的航班",arrival_unknown:"实飞到达时刻未知",
+ unassigned_service_flight:"当天有未归属的实飞",multiple_planned_times:"同一天有多个计划时刻"};
+function seCls(c){return SEZH[c]?"s"+c:"sn";}
+/* 7-cell weekday bar of a table row (r.se) */
+function seBar(se){if(!se)return '<span class="muted small">—</span>';var h=[],t=[];
+ for(var i=0;i<7;i++){var c=se.charAt(i);h.push('<i class="'+seCls(c)+'"></i>');if(SEZH[c])t.push("周"+WD[i]+" "+SEZH[c]);}
+ return '<span class="se" title="'+esc(t.join(" · "))+'">'+h.join("")+"</span>";}
+/* reason group of a row's reason text: up to the first bracket / colon, numbers (but not "FR24") folded to "…" */
+function rzKind(z){return String(z).split(/[（(：:]/)[0].replace(/FR24/g,"\u0001").replace(/\d+(?:[:.\/-]\d+)*/g,"…").replace(/\u0001/g,"FR24").trim()||String(z);}
 
 /* weekdays: "1.3.5.7" -> {0:1,2:1,...}; chips(cls) draws one chip per day with a class (dk dn dd da dx) */
 function fdset(s){var o={};for(var i=0;i<7;i++)if(s&&s.charAt(i)&&s.charAt(i)!==".")o[i]=1;return o;}
@@ -62,7 +78,7 @@ function copyText(s){
  var ok=document.execCommand("copy");t.remove();return ok?Promise.resolve():Promise.reject();}
 
 var COLS=[["c","结论",1],["v","VAMSYS ID",0],["op","航司",0],["cs","呼号",1],["num","航班号",0],["route","航线",1],
- ["dep","起飞 UTC",1],["arr","到达 UTC",1],["days","班期",1],["acts","本季实飞",1],["la","末次实飞",0],["rv","待确认",1],
+ ["dep","起飞 UTC",1],["arr","到达 UTC",1],["days","班期",1],["se","星期状态",1],["acts","本季实飞",1],["la","末次实飞",0],["rv","待确认",1],
  ["chg","变更",0],["st","证据",0],["conf","置信度",0],["csv","CSV",0],["why","原因",0]];
 var FIELDS=[["op","航司"],["cs","呼号"],["num","航班号"],["o","起飞机场"],["d","到达机场"],["ty","类型"],["dep","起飞"],["arr","到达"],
  ["days","班期"],["fl","机型"],["ci","CI"],["sd","Start Date"],["ed","End Date"],["hid","隐藏"]];
@@ -75,7 +91,7 @@ var ROWS=D.rows,S=D.summary,M=D.meta,AP=D.airports||{},CR=D.cal_range||{},tol=CR
 var CATZH={};D.cats.forEach(function(c){CATZH[c.code]=c.zh;});
 var CSVNAME={};(D.csv||[]).forEach(function(c){if(c.key)CSVNAME[c.key]=c.name;});
 var DET=D.detail||null,detP=null,allWeeks=false,moreOpen=false,shown=PAGE,list=[];
-var st={tab:"all",q:"",op:"",ev:"",conf:"",chg:"",gap:"",sort:"",desc:"",sel:""};
+var st={tab:"all",q:"",op:"",ev:"",conf:"",ss:"",rz:"",chg:"",gap:"",sort:"",desc:"",sel:""};
 (function(s){if(!s)return;if(s.indexOf("=")<0){st.tab=s;return;}new URLSearchParams(s).forEach(function(v,k){if(k in st)st[k]=v;});})(
  opts.state||(opts.hash?decodeURIComponent((location.hash||"").slice(1)):""));
 var cols;
@@ -85,8 +101,11 @@ loadCols();
 /* complete a table row with its detail: r.tgt / r.cur / r.ev / r.plan / ... (as one object per row) */
 function expand(r){if(r.tgt)return r;var x=DET&&DET[r.i]||{};
  r.tgt={op:r.op,cs:r.cs,num:r.num,o:r.o,d:r.d,ty:x.ty,dep:r.dep,arr:r.arr,days:r.days,fl:x.fl,ci:x.ci,hid:x.hid,sd:x.sd,ed:x.ed};
- r.cur=x.cur;r.ev=x.ev||{};r.plan=x.plan;r.dap=x.dap;r.si=x.si;r.det=x.det;r.ra=x.ra;r.rc=x.rc||[];return r;}
-function catName(c){return CAT[c]?CAT[c][0]:CATZH[c]||c;}
+ r.cur=x.cur;r.ev=x.ev||{};r.plan=x.plan;r.dap=x.dap;r.si=x.si;r.det=x.det;r.ra=x.ra;r.rc=x.rc||[];r.sev=x.sev||null;return r;}
+/* category names come from the backend (cats[].zh); CAT only gives colours. A category this run does not have
+   (e.g. a diff's previous category) shows its code. */
+function catName(c){return CATZH[c]||c;}
+function rzKinds(r){if(!r._rk){var o=[];r.rz.forEach(function(z){var k=rzKind(z);if(o.indexOf(k)<0)o.push(k);});r._rk=o;}return r._rk;}
 function catPill(r){return '<span class="pill" title="'+esc(CATZH[r.c]||r.c)+'">'+(r.c==="KEEP"?"":'<span class="dot" style="background:'+(CAT[r.c]||["","","#7a828c"])[2]+'"></span>')+esc(catName(r.c))+"</span>";}
 function city(a){return AP[a]||"";}
 function fileLink(name,label){if(!name)return "";return opts.fileUrl?'<a href="'+esc(opts.fileUrl(name))+'" download>'+esc(label||name)+"</a>":esc(label||name);}
@@ -141,6 +160,7 @@ function cell(r,k){
   case "route":var a=city(r.o),b=city(r.d),codes=esc(r.o)+(r.d?" → "+esc(r.d):"");
    return a||b?esc(a||r.o)+(r.d?" → "+esc(b||r.d):"")+'<span class="sub">'+codes+"</span>":'<span class="mono">'+codes+"</span>";
   case "days":return daysChips(r.days,r.cd,r.dd);
+  case "se":return seBar(r.se);
   case "acts":return '<span class="mono">'+esc(r.acts)+"</span> 班";
   case "rv":return r.rv?'<span class="pill warn">'+esc(reviewNote(r))+"</span>":"";
   case "chg":return r.ch.map(function(c){return '<span class="pill warn">'+esc(FZH[FMAP[c.f]]||c.f)+"</span>";}).join(" ");
@@ -151,15 +171,16 @@ function cell(r,k){
   default:return '<span class="mono">'+esc(r[k])+"</span>";
  }
 }
-function sortVal(r,k){return k==="chg"?r.ch.length:k==="why"?r.rz.join(" "):k==="route"?r.o+r.d:k==="c"?catName(r.c):k==="rv"?(r.rv?reviewNote(r):""):r[k];}
-function hay(r){if(!r._h)r._h=[r.c,CATZH[r.c],catName(r.c),r.v,r.op,r.cs,r.num,r.o,r.d,city(r.o),city(r.d),r.dep,r.arr,r.days,r.st,r.csv,r.rn,r.rz.join(" "),r.rf.join(" "),r.ch.map(function(c){return c.f;}).join(" "),(r.pr||[]).join(" ")].join(" ").toLowerCase();return r._h;}
+function sortVal(r,k){return k==="chg"?r.ch.length:k==="why"?r.rz.join(" "):k==="route"?r.o+r.d:k==="c"?catName(r.c):k==="rv"?(r.rv?reviewNote(r):""):k==="se"?SSORD.indexOf(r.ss||"-")+(r.se||""):r[k];}
+function hay(r){if(!r._h)r._h=[r.c,CATZH[r.c],r.v,r.op,r.cs,r.num,r.o,r.d,city(r.o),city(r.d),r.dep,r.arr,r.days,r.st,r.csv,r.rn,r.rz.join(" "),r.rf.join(" "),r.ch.map(function(c){return c.f;}).join(" "),(r.pr||[]).join(" ")].join(" ").toLowerCase();return r._h;}
 function filtered(){
  var out=ROWS,t=st.tab;
  if(t.indexOf("cat:")===0)out=out.filter(function(r){return r.c===t.slice(4);});
  else if(t==="review")out=out.filter(function(r){return r.rv;});
  var q=st.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
  out=out.filter(function(r){
-  if(st.op&&r.op!==st.op||st.ev&&r.st!==st.ev||st.conf&&r.conf!==st.conf||st.chg&&!r.ch.length||st.gap&&!r.gap)return false;
+  if(st.op&&r.op!==st.op||st.ev&&r.st!==st.ev||st.conf&&r.conf!==st.conf||st.chg&&!r.ch.length||st.gap&&!r.gap||st.ss&&(r.ss||"-")!==st.ss)return false;
+  if(st.rz&&rzKinds(r).indexOf(st.rz)<0)return false;
   if(q.length){var h=hay(r);for(var i=0;i<q.length;i++)if(h.indexOf(q[i])<0)return false;}return true;});
  if(st.sort){var k=st.sort,d=st.desc?-1:1;out=out.slice().sort(function(a,b){var x=sortVal(a,k),y=sortVal(b,k);
   if(typeof x==="number"&&typeof y==="number")return d*(x-y);return d*String(x==null?"":x).localeCompare(String(y==null?"":y),"zh");});}
@@ -167,10 +188,18 @@ function filtered(){
 }
 function select(key,label,names){var s={};ROWS.forEach(function(r){var v=r[key==="ev"?"st":key];if(v!==""&&v!=null)s[v]=1;});
  return '<select class="in" data-f="'+key+'" aria-label="'+label+'"><option value="">'+label+"：全部</option>"+Object.keys(s).sort().map(function(v){return '<option value="'+esc(v)+'"'+(st[key]===v?" selected":"")+">"+label+"："+esc(names&&names[v]||v)+"</option>";}).join("")+"</select>";}
+/* select over counted values: opts = [[value, text, count]] */
+function cselect(key,label,o,cls){if(st[key]&&!o.some(function(x){return x[0]===st[key];}))o.push([st[key],st[key],0]);
+ return '<select class="in'+(cls?" "+cls:"")+'" data-f="'+key+'" aria-label="'+label+'"><option value="">'+label+"：全部</option>"+o.map(function(x){return '<option value="'+esc(x[0])+'"'+(st[key]===x[0]?" selected":"")+">"+label+"："+esc(x[1])+"（"+x[2]+"）</option>";}).join("")+"</select>";}
+function ssOpts(){var n={};ROWS.forEach(function(r){var k=r.ss||"-";n[k]=(n[k]||0)+1;});
+ return Object.keys(n).sort(function(a,b){return SSORD.indexOf(a)-SSORD.indexOf(b);}).map(function(k){return [k,SSZH[k]||k,n[k]];});}
+function rzOpts(){var n={};ROWS.forEach(function(r){rzKinds(r).forEach(function(k){n[k]=(n[k]||0)+1;});});
+ return Object.keys(n).sort(function(a,b){return n[b]-n[a]||a.localeCompare(b,"zh");}).map(function(k){return [k,k,n[k]];});}
+function seLegend(){return '<span class="se-key">星期状态'+Object.keys(SEZH).map(function(c){return '<span><i class="'+seCls(c)+'"></i>'+SEZH[c]+"</span>";}).join("")+'<span><i class="sn"></i>不适用</span></span>';}
 function drawTable(){
  var nGap=ROWS.filter(function(r){return r.gap;}).length;
  VIEW.innerHTML='<div class="vr-bar"><label class="vr-search">'+icon("search","muted")+'<input type="search" data-r="q" aria-label="搜索" placeholder="呼号、航班号、机场或城市" value="'+esc(st.q)+'"><span class="kbd">/</span></label>'+
-  select("op","航司")+select("ev","证据",EV)+select("conf","置信度",CONF)+
+  select("op","航司")+select("ev","证据",EV)+select("conf","置信度",CONF)+cselect("ss","时段结论",ssOpts())+cselect("rz","原因",rzOpts(),"rzsel")+
   '<button type="button" class="chip" data-t="gap" aria-pressed="'+!!st.gap+'" title="计划里去程或回程缺一段的航线">去回程缺失 <span class="n">'+nGap+"</span></button>"+
   '<button type="button" class="chip" data-t="chg" aria-pressed="'+!!st.chg+'">只看有变更</button>'+
   '<span class="sp"></span><span class="muted small" data-r="cnt"></span>'+
@@ -179,7 +208,7 @@ function drawTable(){
   '<button type="button" class="btn sm" data-act="csv" title="把当前筛选结果导出为 CSV 文件">导出当前筛选为 CSV</button>'+
   '<div class="card pop vr-cols" data-r="colpop" hidden></div></div>'+
   '<div class="vr-split" data-r="split"><section class="vr-list" aria-label="航线列表"><div class="card vr-tbl'+(store("vcca-dense")?" dense":"")+'" data-r="tbl"><table class="tbl"><thead></thead><tbody></tbody></table></div>'+
-  '<div class="vr-foot"><span data-r="more"></span><span class="keys"><span class="kbd">↑</span> <span class="kbd">↓</span> 上一条 / 下一条</span><span class="keys"><span class="kbd">Esc</span> 关闭详情</span><span class="keys"><span class="kbd">/</span> 搜索</span><span class="keys">筛选条件随链接保存，可直接分享</span></div></section>'+
+  '<div class="vr-foot"><span data-r="more"></span>'+seLegend()+'<span class="keys"><span class="kbd">↑</span> <span class="kbd">↓</span> 上一条 / 下一条</span><span class="keys"><span class="kbd">Esc</span> 关闭详情</span><span class="keys"><span class="kbd">/</span> 搜索</span><span class="keys">筛选条件随链接保存，可直接分享</span></div></section>'+
   '<div class="vr-drag" data-r="drag" role="separator" aria-orientation="vertical" title="拖动调整宽度，双击复原"></div><aside class="card vr-detail" data-r="detail" aria-label="航线详情"></aside></div>';
  var q=$("q"),timer=null;q.oninput=function(){clearTimeout(timer);timer=setTimeout(function(){st.q=q.value;refilter();},120);};
  VIEW.querySelectorAll("select[data-f]").forEach(function(s){s.onchange=function(){st[s.getAttribute("data-f")]=s.value;refilter();};});
@@ -212,8 +241,8 @@ function drawCols(){var p=$("colpop");
 
 /* ---------- CSV of the current filter (built in the browser, so it works offline too) ---------- */
 function exportCsv(){
- var head=["结论","类别代码","VAMSYS ID","航司","呼号","航班号","起飞机场","起飞机场名称","到达机场","到达机场名称","起飞UTC","到达UTC","班期","VAMSYS班期","本季实飞","末次实飞","证据","置信度","待确认","复核标记","变更","CSV","原因","计划来源"];
- var rows=filtered().map(function(r){return [CATZH[r.c]||r.c,r.c,r.v,r.op,r.cs,r.num,r.o,city(r.o),r.d,city(r.d),r.dep,r.arr,r.days,r.cd||"",r.acts,r.la,EV[r.st]||r.st,CONF[r.conf]||r.conf,
+ var head=["结论","类别代码","VAMSYS ID","航司","呼号","航班号","起飞机场","起飞机场名称","到达机场","到达机场名称","起飞UTC","到达UTC","班期","VAMSYS班期","本季实飞","末次实飞","星期状态","时段结论","证据","置信度","待确认","复核标记","变更","CSV","原因","计划来源"];
+ var rows=filtered().map(function(r){return [CATZH[r.c]||r.c,r.c,r.v,r.op,r.cs,r.num,r.o,city(r.o),r.d,city(r.d),r.dep,r.arr,r.days,r.cd||"",r.acts,r.la,r.se||"",SSZH[r.ss||"-"],EV[r.st]||r.st,CONF[r.conf]||r.conf,
   r.rv?reviewNote(r):"",r.rf.join(" "),r.ch.map(function(c){return (FZH[FMAP[c.f]]||c.f)+": "+c.o+" → "+c.n;}).join("；"),r.csv,r.rz.join("；"),(r.pr||[]).join("；")];});
  /* a leading = + - @ would be read as a formula by spreadsheet programs */
  function q(v){v=String(v==null?"":v);if(/^[=+\-@\t\r]/.test(v))v="'"+v;return /[",\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
@@ -261,6 +290,7 @@ function renderDetail(i){
    "<div>"+(!CSVNAME[r.csv]?"本次不导出 CSV，只需确认结论。":CSVNAME[r.csv].indexOf("待复核")>=0?"同意：将「待复核」CSV 中此行并入主 CSV；不同意：删除该行。":"同意：按导入顺序导入；不同意：从 CSV 中删除该行。")+"</div></div></div>");}
  h.push("<h3>计划 / VAMSYS / 建议 / FR24 对照</h3>"+compare(r,cur,m));
  if(m)h.push(calendar(r,m));
+ if(r.c!=="AIRPORT_ADD")h.push(slotEv(r));
  var sib=slotTable(r);if(sib)h.push('<h3 data-r="sibs">同航线其他时段（共 '+siblings(r).length+" 个排期）</h3>"+sib);
  h.push('<h3>依据</h3><ul class="reasons">'+r.rz.map(function(z,j){return "<li>"+esc(z)+(r.rf.indexOf(r.rc[j])>=0?' <span class="pill warn">待确认</span>':"")+" <code>"+esc(r.rc[j])+"</code></li>";}).join("")+"</ul>");
  h.push('<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px">'+(r.v?'<button type="button" class="btn sm" data-act="copyid">复制 VAMSYS ID</button>':"")+(sib?'<button type="button" class="btn sm" data-act="sibs">同航线其他时段</button>':"")+"</div>");
@@ -326,6 +356,43 @@ function calendar(r,m){
  function key(css,label){return '<span><i style="'+css+'"></i>'+label+"</span>";}
  h.push('</div><div class="legend">'+key("background:var(--ok-bg);outline:1px solid var(--ok)","已执行")+key("background:var(--bad-bg);outline:1px solid var(--bad)","计划内未执行")+key("outline:1px dashed var(--muted)","未到日期")+
   (other?key("background:var(--gold-bg);outline:1px solid var(--gold)","其他时段"):"")+(sched?key("background:var(--info-bg);outline:1px solid var(--info)","其他排期（Sn）"):"")+"<span>本时段 = "+esc(r.tgt.dep||"—")+" ±"+tol+" 分</span></div>");
+ return h.join("");
+}
+/* slot evidence of this row (detail.sev, 判定逻辑优化 §4 C4): status, FR24 slot, freshness, each weekday and
+   the per-day grid (rows = weekdays, columns = weeks from week0, UTC) with the notes of the non-F days */
+function slotEv(r){
+ var v=r.sev,h=['<h3>时段证据</h3>'];
+ if(!v)return h[0]+'<div class="muted">本次运行没有时段证据</div>';
+ var days=v.days||{},wds=Object.keys(days).sort(),daily=v.daily||{},dp=v.daily_proof||{},nw=v.weeks||0,w0=v.week0?dUTC(v.week0):null;
+ function pz(p){return p?'<span class="pill warn">'+esc(PROOFZH[p]||p)+"</span>":"";}
+ function code(c){return '<span class="se-c"><i class="'+seCls(c)+'"></i>'+esc(SEZH[c]||c)+"</span>";}
+ function date(wd,wk){return w0==null?"":dStr(w0+(7*wk+(+wd))*DAY);}
+ var tg=v.target;
+ h.push('<dl class="kv"><dt>整段结论</dt><dd>'+esc(SVZH[v.status]||v.status)+(v.proof?" "+pz(v.proof):"")+"</dd>"+
+  "<dt>FR24 时段</dt><dd>"+(v.bank?'<span class="mono">'+esc(v.bank)+"</span>，实飞 "+esc(v.bank_acts)+" 班":'<span class="muted">未找到对应时段</span>')+"</dd>"+
+  "<dt>数据新鲜度</dt><dd>"+(v.fresh?'<span class="pill ok">新鲜</span>':'<span class="pill warn">不新鲜</span>')+' <span class="muted">最近抓取</span> <span class="mono">'+esc(v.last_fetch||"—")+"</span></dd>"+
+  (tg?"<dt>新目标时段</dt><dd class=\"mono\">"+esc(tg.dep)+"–"+esc(tg.arr)+'</dd>':"")+
+  "<dt>观测范围</dt><dd>"+(v.week0?'<span class="mono">'+esc(v.week0)+"</span> 起 "+esc(nw)+" 周（UTC）":"—")+"</dd></dl>");
+ if(!wds.length)return h.join("")+'<div class="muted" style="margin-top:6px">没有适用的星期</div>';
+ h.push('<div class="scroll card" style="margin-top:10px"><table class="tbl"><thead><tr><th>星期</th><th>结论</th><th>实飞</th><th>近期</th><th>最近实飞</th><th>负证来源</th>'+(tg?"<th>新目标 实飞 / 近期</th>":"")+"</tr></thead><tbody>"+
+  wds.map(function(k){var d=days[k],t=tg&&tg.days&&tg.days[k];return "<tr><td>周"+WD[k]+"</td><td>"+code(d.s)+'</td><td class="mono">'+esc(d.acts)+'</td><td class="mono">'+esc(d.recent)+'</td><td class="mono">'+esc(d.last||"—")+"</td><td>"+(d.proof?esc(PROOFZH[d.proof]||d.proof):"")+"</td>"+
+   (tg?'<td class="mono">'+(t?esc(t.acts)+" / "+esc(t.recent):"")+"</td>":"")+"</tr>";}).join("")+"</tbody></table></div>");
+ /* notes of the exception days, grouped by text */
+ var ex={},notes={},order=[];
+ (v.exceptions||[]).forEach(function(e){var k=e.weekday+"_"+e.week,t;
+  if(e.reason!=null)t="不能判断："+(UZH[e.reason]||e.reason)+(e.flight?"（实飞 "+e.flight+"）":"");
+  else if(e.covered_by)t="由其他库行承接："+e.covered_by.map(function(c){return "ID "+(c.vroute_id||"—")+(c.flight?" 实飞 "+c.flight:"");}).join("；");
+  else if(e.flight||e.bank)t="偏时：实飞 "+(e.flight||"—")+" 归入时段 "+(e.bank||"—");
+  else t=JSON.stringify(e);
+  ex[k]=t;if(!(t in notes)){notes[t]=[];order.push(t);}notes[t].push(date(e.weekday,e.week));});
+ if(nw&&w0!=null){
+  var g=['<div class="sev-grid" style="grid-template-columns:34px repeat('+nw+',28px)"><div></div>'];
+  for(var w=0;w<nw;w++)g.push('<div class="hd" title="'+dStr(w0+7*w*DAY)+' 起的一周">'+dStr(w0+7*w*DAY).slice(5).replace("-","/")+"</div>");
+  wds.forEach(function(k){var s=daily[k]||"F".repeat(nw),p=dp[k]||"";g.push('<div class="lb">周'+WD[k]+"</div>");
+   for(var w=0;w<nw;w++){var c=s.charAt(w)||".",pr=(c==="A"||c==="D")?p.charAt(w):"",x=ex[k+"_"+w],t=date(k,w)+" 周"+WD[k]+" "+(SEZH[c]||"无应飞机会")+(pr&&pr!=="."?" · 负证："+(PROOFZH[pr]||pr):"")+(x?" · "+x:"");
+    g.push('<div class="'+seCls(c)+(x?" x":"")+'" title="'+esc(t)+'">'+(c==="."?"":esc(c))+(pr&&pr!=="."?"<sub>"+esc(pr)+"</sub>":"")+"</div>");}});
+  h.push('<div class="muted small" style="margin:12px 0 6px">逐日（列 = 周，日期为 UTC；A / D 格的角标 t = 目标历史，f = 机队证明；右上有圆点的格子见下方说明）</div><div class="scroll">'+g.join("")+"</div></div>");}
+ if(order.length)h.push('<ul class="reasons" style="margin-top:10px">'+order.map(function(t){var ds=notes[t].sort();return "<li>"+esc(t)+' <span class="muted mono small">'+esc(ds.slice(0,8).map(function(d){return d.slice(5);}).join(" "))+(ds.length>8?" … 共 "+ds.length+" 天":"")+"</span></li>";}).join("")+"</ul>");
  return h.join("");
 }
 /* every schedule of this route side by side, FR24 actuals assigned to the nearest slot */
@@ -444,6 +511,11 @@ function audit(h){
  function routes(e){return e.routes.map(esc).join("；")+(e.more?" … 另 "+e.more+" 条":"");}
  if(A.fleets)h.push(section("机队使用情况（"+A.fleets.length+" 个 VAMSYS 机队）",grid(["机队 ID","机型","类别","飞机数","现航线数","执行后","规则内","备注"],A.fleets.map(function(f){
   return [mono(f.fleet_id),mono(f.type_code),esc(f.kind),f.aircraft,f.routes_now,f.routes_after===f.routes_now?f.routes_after:'<span class="pill warn">'+f.routes_after+"</span>",f.in_rules?"是":"否",esc(f.note)];}))));
+ if(A.aliases){var SRC={manual:"手写",auto:"自动",builtin:"内置"},cf=A.alias_conflicts||[];
+  h.push(section("机场别名（"+A.aliases.length+"）",(cf.length?'<div class="pad"><div class="note warn">'+icon("warn")+"<div><b>同一 IATA 对应多个 ICAO，未自动映射（"+cf.length+"）</b><ul>"+
+   cf.map(function(c){return "<li>"+mono(c.code)+"（IATA "+mono(c.iata)+"）候选："+(c.candidates||[]).map(mono).join("、")+"</li>";}).join("")+"</ul></div></div></div>":"")+
+   grid(["原代码","VAMSYS 代码","IATA","来源","影响航线"],A.aliases.map(function(a){return [mono(a.from)+'<span class="sub">'+esc(city(a.from))+"</span>",mono(a.to)+'<span class="sub">'+esc(city(a.to))+"</span>",mono(a.iata||"—"),
+    '<span class="pill'+(a.source==="manual"?" run":"")+'">'+esc(SRC[a.source]||a.source)+"</span>",a.routes];}),"无生效的机场别名")));}
  if(A.unrated)h.push(section("未定级机场（"+A.unrated.length+" 个，机队暂按 4C 窄体池）",grid(["机场","名称","航线数","涉及航线"],A.unrated.map(function(e){return [mono(e.icao),esc(city(e.icao)),e.n,routes(e)];}))));
  h.push(section("VAMSYS 缺场（"+A.missing.length+"）",grid(["机场","名称","航线数","涉及航线","CSV","待确认"],A.missing.map(function(e){
   return [mono(e.icao),e.unlisted?'<span class="pill warn">未列入新增</span>':esc(e.name||city(e.icao)),e.n,routes(e),esc(e.csv),e.rv?"是":""];}))));

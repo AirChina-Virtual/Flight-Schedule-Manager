@@ -183,6 +183,25 @@ text-align:center;font-family:var(--mono);color:var(--muted);min-width:0}
 .vr-sec .scroll{max-height:420px;border-top:1px solid var(--line)}
 .vr-sec .tbl th{position:sticky;top:0}
 .vr-empty{padding:28px;text-align:center;color:var(--muted)}
+/* slot evidence: weekday bar (.se), legend (.se-key), code chip (.se-c), per-day grid (.sev-grid); sF..sU / sn = no slot */
+.sF{--s:var(--ok)}.sD{--s:var(--info)}.sM{--s:var(--gold)}.sA{--s:var(--bad)}.sS{--s:#8a6bd1}.sU{--s:light-dark(#b4bbc4,#59616c)}
+.se{display:inline-flex;gap:2px;vertical-align:middle}
+.se i,.se-key i,.se-c i{width:8px;height:16px;border-radius:2px;background:var(--s);flex:none}
+.se i.sn,.se-key i.sn,.sev-grid .sn{background:transparent;box-shadow:inset 0 0 0 1px var(--line)}
+.se-key{display:inline-flex;gap:4px 10px;flex-wrap:wrap;align-items:center}
+.se-key span{display:inline-flex;align-items:center;gap:4px}
+.se-key i{height:10px}
+.se-c{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.se-c i{height:12px}
+.vr-bar select.rzsel{max-width:260px}
+.sev-grid{display:grid;gap:2px;font:11px var(--mono);width:max-content}
+.sev-grid>div{height:20px;line-height:20px;text-align:center;border-radius:3px;position:relative}
+.sev-grid .hd{font-size:9px;color:var(--muted);letter-spacing:-.3px}
+.sev-grid .lb{color:var(--muted);text-align:right;padding-right:4px}
+.sev-grid [class^=s]{background:color-mix(in srgb,var(--s) 22%,transparent);color:var(--fg);font-weight:700}
+.sev-grid .sF{color:var(--ok);font-weight:400;background:color-mix(in srgb,var(--s) 14%,transparent)}
+.sev-grid sub{font-size:8px;vertical-align:baseline;margin-left:1px;color:var(--muted)}
+.sev-grid .x:after{content:"";position:absolute;top:2px;right:2px;width:4px;height:4px;border-radius:50%;background:var(--fg)}
 @media (max-width:980px){
  .vr-split{height:auto}
  .vr-tbl{max-height:70vh}
