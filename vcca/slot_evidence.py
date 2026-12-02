@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
 from . import util_time as ut
@@ -56,6 +56,7 @@ class Slot:
     candidate: bool = False
     retained: bool = True
     target: Window | None = None
+    positive_window: Window | None = None  # promoted single-day plan: existing ID's actuals, never negative coverage
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,17 @@ class Movement:
     reg: str
     seen: int | None
     number: str = ""
+    sched_dep: int | None = None
+    sched_arr: int | None = None
+    admitted: tuple[int,int] | None = None  # original UTC occurrence proven by departure alone
+
+    @property
+    def clock_dep(self):
+        return self.sched_dep if self.sched_dep is not None else self.dep
+
+    @property
+    def clock_arr(self):
+        return self.sched_arr if self.sched_dep is not None else self.arr
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +104,18 @@ class Occurrence:
     ref_arr: int
     own: int | None      # displayed original UTC occurrence; None for an off-library-day plan
     own_arr: int | None
+    library: bool = False
+    positive_only: bool = False
+
+    def anchors(self):
+        if self.library and (self.own,self.own_arr)!=(self.ref,self.ref_arr):
+            return ((self.own,self.own_arr),(self.ref,self.ref_arr))
+        return ((self.ref,self.ref_arr),)
+
+    def interval(self, offset):
+        midnight = self.service*DAY-offset
+        anchors = self.anchors()
+        return min(midnight,min(t for t,_ in anchors)-RADIUS), max(midnight+DAY-1,max(t for t,_ in anchors)+RADIUS)
 
 
 def _expand(slots, cutoff, offset):
@@ -107,10 +131,14 @@ def _expand(slots, cutoff, offset):
             own, plans = lib.get(day), by_service.get(day, set())
             if own:
                 ref = min(plans, key=lambda p: (abs(p[0]-own[0]), abs(p[1]-own[1]), p)) if plans else own
-                out.append(Occurrence(i, day, *ref, *own))
+                out.append(Occurrence(i, day, *ref, *own, library=bool(slot.rid)))
                 plans = plans - {ref}
             for ref in sorted(plans):
                 out.append(Occurrence(i, day, *ref, *(ref if not slot.rid else (None, None))))
+        if slot.positive_window:
+            for day,pair in slot.positive_window.occurrences(cutoff,offset):
+                if day not in lib:
+                    out.append(Occurrence(i, day, *pair, *pair, library=True, positive_only=True))
     return out, planned
 
 
@@ -169,9 +197,7 @@ class Coverage:
         if self.cutoff is None:
             return None, None, "cutoff_unknown", "cutoff_unknown"
         day = occ.service
-        midnight = day*DAY-self.offset
-        start = min(midnight, occ.ref-RADIUS)
-        end = max(midnight+DAY-1, occ.ref+RADIUS)
+        start,end = occ.interval(self.offset)
         limit = self.cfg.thresholds.fresh_max_days
         target = self.history.targets.get((key, day), self.history.flight_sources.get(key[1], ()))
         tl, tok = self.history.proof(target, start, end, self.cutoff, limit)
@@ -194,12 +220,17 @@ def _diff(a, b):
     return abs((a-b+720)%1440-720)
 
 
+def bank_pair(f, th):
+    if f.clock_arr is None:
+        return None
+    if f.sched_dep is not None:
+        return f.sched_dep//60%1440, f.sched_arr//60%1440
+    return tuple(ut.round_ts(t,th.real_time_round_min)//60%1440 for t in (f.dep,f.arr))
+
+
 def _banks(flights, th):
-    """Cluster rounded, actual-only clock pairs; schedules never supply a mode or a count."""
-    unit = th.real_time_round_min
-    def minute(t):
-        return (ut.round_ts(t, unit)//60) % 1440
-    pairs = [(minute(f.dep), minute(f.arr)) if f.arr is not None else None for f in flights]
+    """Cluster only actual flights. Preserve scheduled minutes; round observed clocks on fallback."""
+    pairs = [bank_pair(f,th) for f in flights]
     modes, assignment, counts = [], {}, Counter()
     for pair, n in sorted(Counter(p for p in pairs if p is not None).items(), key=lambda x: (-x[1], x[0])):
         def distance(m):
@@ -215,6 +246,21 @@ def _banks(flights, th):
 
 def _label(pair):
     return "-".join(ut.fmt_hm(m) for m in pair) if pair else None
+
+
+def scheduled_move(records, th):
+    """One published departure band, one repeatable arrival. Isolated arrival offsets are not a second service."""
+    if any(r.flight.sched_dep is None or r.flight.sched_arr is None for r in records):
+        return None
+    pairs = [(r.flight.sched_dep//60%1440,r.flight.sched_arr//60%1440) for r in records]
+    dep_tol,arr_tol = th.plan_attach
+    def hits(b):
+        return {i for i,(d,a) in enumerate(pairs) if _diff(d,b[0])<=dep_tol and _diff(a,b[1])<=arr_tol}
+    supported = {b:hits(b) for b in set(pairs)}
+    supported = {b:idx for b,idx in supported.items() if len(idx)>=th.time_override_min_acts}
+    centers = [b for b,idx in supported.items() if all(_diff(d,b[0])<=dep_tol for d,_ in pairs)
+               and all(idx & other for other in supported.values())]
+    return min(centers,key=lambda b:(-len(supported[b]),sum(_diff(d,b[0]) for d,_ in pairs),b),default=None)
 
 
 def _proof(values):
@@ -245,7 +291,7 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
     th = cfg.thresholds
     ws = slot.plans if not slot.rid and slot.plans else (slot.window,)
     weekdays = set().union(*(w.days for w in ws))
-    start = min(w.start for w in ws)//DAY
+    start = min(min(w.start for w in ws), min((r.occ.own for r in records),default=ws[0].start))//DAY
     monday = start-_weekday(start)
     weeks = max(0, (horizon//DAY-monday)//7+1) if horizon else 0
     recent = cutoff-th.recent_window_days*DAY if cutoff else float("inf")
@@ -254,7 +300,7 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
     duplicates, moved_to, move_count = set(), set(), Counter()
     last_fetch = max((r.last or 0 for r in records), default=0)
     moved = [r for r in records if r.code=="M"]
-    local_modes, local_counts = _banks([r.flight for r in moved],th)
+    local_modes, _ = _banks([r.flight for r in moved],th)
     for r,mode in zip(moved,local_modes):
         r.bank = mode  # Only this slot's owned offsets can determine its retime.
     if slot.window.dep is not None and slot.window.arr is not None:
@@ -309,16 +355,34 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
         used, state = [], "U"
         fresh = cutoff and any(r.last and r.last >= fresh_after for r in values)
         if fresh:
-            changes = {r.bank for r in current if r.code == "M"}
-            if any(r.code == "F" for r in current):
+            # Old F days stay in the strip. If an observed timetable then changes
+            # and the last two services both fly the new timetable, judge the new run.
+            evidence = current
+            on = [r for r in current if r.code=="F"]
+            if on and len(current)-len(on)>=th.time_override_min_acts:
+                last_on = max(on,key=lambda r:r.flight.clock_dep)
+                later = [r for r in current if r.flight.clock_dep>last_on.flight.clock_dep]
+                if (last_on.flight.sched_dep is not None and last_on.flight.sched_arr is not None
+                        and len(later)>=th.time_override_min_acts and scheduled_move(later,th) is not None):
+                    evidence = later
+            changes = {r.bank for r in evidence if r.code == "M"}
+            if any(r.code == "F" for r in evidence):
                 if any(r.code == "F" and r.flight.seen and r.flight.seen >= fresh_after for r in current):
                     state = "F"
             elif changes:
-                if len(changes) == 1 and None not in changes and any(
-                        r.flight.seen and r.flight.seen >= fresh_after for r in current):
+                dest = next(iter(changes)) if len(changes)==1 else None
+                # The clustering tolerance can merge two repeatable arrival times. A single
+                # import target must also fit the narrower evidence tolerance.
+                if dest is None or any(r.flight.sched_arr is not None and r.flight.sched_dep is not None and
+                        (_diff(r.flight.clock_dep//60%1440,dest[0])>th.plan_attach[0] or
+                         _diff(r.flight.clock_arr//60%1440,dest[1])>th.plan_attach[1]) for r in evidence):
+                    dest = scheduled_move(evidence,th)
+                if dest is not None and any(r.flight.seen and r.flight.seen >= fresh_after for r in evidence):
                     state = "M"
-                    moved_to.update(changes)
-                    move_count.update(r.bank for r in flights if r.code == "M")
+                    moved_to.add(dest)
+                    move_count[dest] += sum(r.code=="M" and r.flight.clock_arr is not None
+                        and _diff(r.flight.clock_dep//60%1440,dest[0])<=th.plan_attach[0]
+                        and _diff(r.flight.clock_arr//60%1440,dest[1])<=th.plan_attach[1] for r in flights)
             elif resolved and all(r.code == "D" for r in resolved):
                 state, used = "D", resolved
                 duplicates.update(r.occ.service for r in used)
@@ -346,7 +410,7 @@ def _summarize(slot, records, cutoff, horizon, counts, cfg):
     elif "S" in states and states <= {"S","A"}:
         status = "stopped"
     proof = _proof(day["proof"] for day in days.values()) if status in ("duplicate","stopped","absent") else None
-    bank_acts = local_counts.get(bank,0) if status=="moved" else counts.get(bank,0)
+    bank_acts = move_count[bank] if status=="moved" else counts.get(bank,0)
     result = dict(status=status, bank=_label(bank), bank_acts=bank_acts, fresh=bool(
         cutoff and last_fetch and last_fetch >= fresh_after), last_fetch=_date(last_fetch//DAY) if last_fetch else None,
         days=days, proof=proof, week0=_date(monday), weeks=weeks, daily=grid, daily_proof=sources, exceptions=details)
@@ -359,6 +423,66 @@ class Allocation:
     claims: dict = field(default_factory=lambda: defaultdict(list))  # row -> [(service date, Movement)]
     remaining: list = field(default_factory=list)
     target_only: dict = field(default_factory=lambda: defaultdict(list))
+    unsettled: list = field(default_factory=list)  # contested departures relevant to remaining FR24 candidates
+
+
+def departure_claims(occs, flights, incomplete, residual, occupied, cfg):
+    """Resolve departures without an arrival after full clock pairs expose independent extra services."""
+    from bisect import bisect_left, bisect_right
+    th = cfg.thresholds
+    entries = sorted((dep,i,arr) for i,o in enumerate(occs) for dep,arr in o.anchors())
+    times = [p[0] for p in entries]
+    modes,_ = _banks([flights[f] for f in residual],th)
+    extra = {(b,((flights[f].clock_dep-b[0]*60+DAY//2)//DAY+3)%7)
+             for f,b in zip(residual,modes) if b}
+    possible, unclear, reserved = defaultdict(list), set(), set()
+    for f in incomplete:
+        t = flights[f].clock_dep
+        radius = th.plan_attach[0]*60
+        near = defaultdict(list)
+        for dep,i,arr in entries[bisect_left(times,t-radius):bisect_right(times,t+radius)]:
+            near[i].append((dep,arr))
+        extras = [b for b,wd in extra if ((t-b[0]*60+DAY//2)//DAY+3)%7==wd
+                  and _diff(t//60%1440,b[0])<=th.plan_attach[0]]
+        if near or len(extras)>1:
+            reserved.add(f)
+        if len(near)==1 and not extras:
+            i, pairs = next(iter(near.items()))
+            if i not in occupied:
+                own = (occs[i].own,occs[i].own_arr)
+                possible[i].append((f,own if own in pairs else min(pairs,key=lambda p:abs(t-p[0]))))
+        elif near or len(extras)>1:
+            unclear.update(near)
+        elif not extras:
+            far = {i for _,i,_ in entries[bisect_left(times,t-RADIUS):bisect_right(times,t+RADIUS)]
+                   if not occs[i].positive_only}
+            if far:
+                unclear.update(far)
+                reserved.add(f)
+    won = {}
+    for i,options in possible.items():
+        if len(options)==1 and i not in unclear:
+            won[i] = options[0]
+        else:
+            unclear.add(i)
+    return won, unclear, reserved
+
+
+def assign_complete(slots, occs, extra, flights, complete, tolerance, fixed=()):
+    available = set(complete)
+    claims, ambiguous = {}, set()
+    for candidate in (False, True):
+        if candidate:
+            idx = [i for i in range(len(extra)) if len(occs)+i not in fixed]
+            tmp, _, used = match([extra[i] for i in idx], flights, available, tolerance, in_tolerance_only=True)
+            added = {idx[i]:f for i,f in tmp.items()}
+            available -= used
+        group = [i for i,o in enumerate(occs) if slots[o.row].candidate == candidate and i not in fixed]
+        won, unclear, used = match([occs[i] for i in group], flights, available, tolerance)
+        claims.update((group[i], f) for i,f in won.items())
+        ambiguous.update(group[i] for i in unclear)
+        available -= used
+    return claims, ambiguous, added, available
 
 
 def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *, coverage=None, allocation=None):
@@ -366,54 +490,77 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
     horizon = cutoff or max((f.dep for f in flights), default=0)
     occs, plans = _expand(slots, horizon, offset)
     coverage = coverage or Coverage(history, visits, key[0], cfg, cutoff)
-    available = set(range(len(flights)))
-    claims, ambiguous = {}, set()
+    scheduled = {(o.row,o.service) for o in occs}
+    extra = [Occurrence(i,day,dep,arr,None,None)
+             for i,s in enumerate(slots) if s.target and not s.candidate
+             for day,(dep,arr) in s.target.occurrences(horizon,offset)
+             if (i,day) not in scheduled and any(w.active(dep) for w in
+                                                 (s.plans if not s.rid and s.plans else (s.window,)))]
+    incomplete = [i for i,f in enumerate(flights) if f.clock_arr is None]
+    complete = [i for i,f in enumerate(flights) if f.clock_arr is not None]
+    tolerance = cfg.thresholds.plan_attach
+    claims,ambiguous,added,available = assign_complete(slots,occs,extra,flights,complete,tolerance)
+    admitted = {}
+    if incomplete:
+        n = len(occs)
+        # A global optimum using only complete pairs may have put an off-time flight on this ID.
+        # A uniquely on-time departure wins instead; return the displaced flight to the matching graph.
+        on_time = {i for i,f in claims.items() if within(*occs[i].anchors()[0],flights[f],tolerance)}
+        won,unclear,reserved = departure_claims(occs+extra,flights,incomplete,sorted(available),
+                                               on_time|ambiguous|{n+i for i in added},cfg)
+        # A complete match at a paired plan time only yields to the ID's original clock.
+        won = {i:(f,p) for i,(f,p) in won.items() if i not in claims or p==occs[i].anchors()[0]
+               or not within(occs[i].ref,occs[i].ref_arr,flights[claims[i]],tolerance)}
+        if any(i in claims for i in won):
+            claims,ambiguous,added,available = assign_complete(slots,occs,extra,flights,complete,tolerance,won)
+            # Only genuinely released flights can establish a rival extra bank. An M
+            # still owned by another occurrence is not a second service on this weekday.
+            checked,contested,more = departure_claims(occs+extra,flights,incomplete,sorted(available),
+                                                      claims.keys()|ambiguous|{n+i for i in added},cfg)
+            won = {i:v for i,v in won.items() if checked.get(i)==v}
+            unclear.update(contested)
+            reserved.update(more)
+        ambiguous.update(i for i in unclear if i<n and i not in claims)
+        for i,(f,pair) in won.items():
+            admitted[f] = replace(flights[f],admitted=pair)
+            if i<n:
+                claims[i] = f
+            else:
+                added[i-n] = f
+        if allocation is not None:
+            allocation.unsettled.extend(flights[f].clock_dep for f in reserved if f not in admitted)
+        available.update(set(incomplete)-reserved)
     target_counts = [defaultdict(Counter) for _ in slots]
     def count_target(row, wd, f):
         count = target_counts[row][str(wd)]
         count["acts"] += 1
         count["recent"] += int(bool(cutoff and flights[f].dep >= cutoff-cfg.thresholds.recent_window_days*DAY))
-    for candidate in (False, True):
-        if candidate:
-            # Existing schedules have first claim. Target-only weekdays can use remaining
-            # in-tolerance flights; retimes of an existing service use that very same claim below.
-            scheduled = {(o.row, o.service) for o in occs}
-            extra = [Occurrence(i, day, dep, arr, None, None)
-                     for i,s in enumerate(slots) if s.target and not s.candidate
-                     for day,(dep,arr) in s.target.occurrences(horizon, offset)
-                     if (i, day) not in scheduled and any(w.active(dep) for w in
-                                                          (s.plans if not s.rid and s.plans else (s.window,)))]
-            added, _, used = match(extra, flights, available, cfg.thresholds.plan_attach, in_tolerance_only=True)
-            for i,f in added.items():
-                count_target(extra[i].row, _weekday(extra[i].ref//DAY), f)
-                if allocation is not None:
-                    allocation.claims[extra[i].row].append((extra[i].service, flights[f]))
-                    allocation.target_only[extra[i].row].append((extra[i].service, flights[f]))
-            available -= used
-        group = [i for i,o in enumerate(occs) if slots[o.row].candidate == candidate]
-        won, unclear, used = match([occs[i] for i in group], flights, available, cfg.thresholds.plan_attach)
-        claims.update((group[i], f) for i,f in won.items())
-        ambiguous.update(group[i] for i in unclear)
-        available -= used
+    for i,f in added.items():
+        o = extra[i]
+        count_target(o.row,_weekday(o.ref//DAY),f)
+        if allocation is not None:
+            pair = (o.service,admitted.get(f,flights[f]))
+            allocation.claims[o.row].append(pair)
+            allocation.target_only[o.row].append(pair)
     # An owned flight belongs to its assigned service date, even if it crossed local midnight.
     owners = {f: i for i,f in claims.items()}
     if allocation is not None:
         allocation.remaining.extend(flights[f] for f in sorted(available)
-                                    if cfg.season_start_ts <= flights[f].dep < cfg.season_end_ts)
+                                    if cfg.season_start_ts <= flights[f].clock_dep < cfg.season_end_ts)
         for f, i in owners.items():
-            allocation.claims[occs[i].row].append((occs[i].service, flights[f]))
-    eligible = [f for f,a in enumerate(flights) if f in owners or cfg.season_start_ts <= a.dep < cfg.season_end_ts]
+            allocation.claims[occs[i].row].append((occs[i].service, admitted.get(f,flights[f])))
+    eligible = [f for f,a in enumerate(flights) if f in owners or cfg.season_start_ts <= a.clock_dep < cfg.season_end_ts]
     assigned, counts = _banks([flights[f] for f in eligible], cfg.thresholds)
     modes = dict(zip(eligible, assigned))
     actual_by_day, carried = defaultdict(set), defaultdict(dict)
     for f, flight in enumerate(flights):
         i = owners.get(f)
-        service = (flight.dep+offset)//DAY
+        service = (flight.clock_dep+offset)//DAY
         if i is not None:
             occ = occs[i]
             service = occ.service
             s = slots[occ.row]
-            if (s.rid and s.retained and occ.own is not None and flight.arr is not None
+            if (s.rid and s.retained and occ.own is not None and (flight.clock_arr is not None or f in admitted)
                     and (allocation is not None or s.target is None or s.target.on_service_day(service, offset) is not None)):
                 carried[service][f] = {"vroute_id": s.rid, "flight": flight.fid}
         actual_by_day[service].add(f)
@@ -421,10 +568,12 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
     records = [[] for _ in slots]
     for i, o in enumerate(occs):
         s = slots[o.row]
-        latest, proof, reason, target_reason = coverage.check(key, o)
         f = claims.get(i)
+        if o.positive_only and f is None:
+            continue
+        latest, proof, reason, target_reason = coverage.check(key, o)
         if f is not None:
-            flight = flights[f]
+            flight = admitted.get(f,flights[f])
             if s.target:
                 w = s.target
                 t = w.on_service_day(o.service, offset)
@@ -434,17 +583,16 @@ def evaluate_route(key, slots, flights, unsure, history, cutoff, visits, cfg, *,
         if o.own is None:
             continue
         if f is not None:
-            flight = flights[f]
+            flight = admitted.get(f,flights[f])
             seen = max(latest or 0, flight.seen or 0) or None
-            if flight.arr is None and abs(o.own-flight.dep) <= cfg.thresholds.plan_attach[0]*60:
+            if flight.clock_arr is None and flight.admitted != (o.own,o.own_arr):
                 r = DayResult(o,"U",seen,flight=flight,reason="arrival_unknown")
             else:
                 code = "F" if within(o.own, o.own_arr, flight, cfg.thresholds.plan_attach) else "M"
                 r = DayResult(o,code,seen,flight=flight,bank=modes[f])
         elif i in ambiguous:
             r = DayResult(o,"U",latest,reason="ambiguous_assignment")
-        elif o.service in uncertain_days or _possible(unsure, min(o.ref-RADIUS,o.service*DAY-offset),
-                                                      max(o.ref+RADIUS,(o.service+1)*DAY-offset-1)):
+        elif o.service in uncertain_days or _possible(unsure,*o.interval(offset)):
             r = DayResult(o,"U",latest,reason="unresolved_flight")
         elif not proof:
             r = DayResult(o,"U",latest,reason=reason)

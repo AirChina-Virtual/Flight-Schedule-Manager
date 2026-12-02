@@ -76,9 +76,9 @@ class Safety(unittest.TestCase):
         fs += fly("13:00",{3})
         d = next(d for d in result(routes=[lib(1,"05:00",{0}),lib(2,"13:00",{3})],fs=fs).decisions
                  if d.vroute_id=="1")
-        self.assertEqual((d.category,d.target.dep,d.target.arr),(C.UPDATE,"12:05","14:50"))
+        self.assertEqual((d.category,d.target.dep,d.target.arr),(C.UPDATE,"12:00","14:45"))
         target = d.slot_evidence["target"]
-        self.assertEqual((target["dep"],target["arr"],target["days"]["0"]),("12:05","14:50",{"acts":2,"recent":2}))
+        self.assertEqual((target["dep"],target["arr"],target["days"]["0"]),("12:00","14:45",{"acts":2,"recent":2}))
 
     def test_unparseable_end_date_does_not_abort_the_remaining_rows(self):
         ds = result(routes=[lib(1,"08:00",{0},end_date="11/20/2026"),lib(2,"12:00",{0})],fs=fly("12:00",{0})).decisions
@@ -164,7 +164,8 @@ class Safety(unittest.TestCase):
     def test_covered_unresolved_days_count_in_the_retained_weekday_denominator(self):
         h = proof([5,9,12,16,19,23])
         fs = [X.row(NUM,CS,O,D,X.ts(2026,11,9,8))]
-        fs.extend(dict(X.row(NUM,CS,O,D,X.ts(2026,11,i,8)),real_arr=None) for i in (16,23))
+        # With no arrival and a departure outside the slot, these covered dates stay unresolved.
+        fs.extend(dict(X.row(NUM,CS,O,D,X.ts(2026,11,i,10)),sched_arr=None,real_arr=None) for i in (16,23))
         d = next(d for d in result([plan("08:00",{0,3})],[lib(1,"08:00",{0,3})],fs,h).decisions if d.vroute_id)
         self.assertEqual(d.slot_evidence["days"]["0"]["s"],"F")
         self.assertEqual(d.target.days,{0,3})

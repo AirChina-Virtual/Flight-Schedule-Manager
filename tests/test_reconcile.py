@@ -201,7 +201,7 @@ class TableATest(unittest.TestCase):
         self.assertNotIn(RC.WEEKDAY_DROPPED, w.codes(d8))
         old, = w.key("CCA109", C.WATCH_PLAN)
         d9, = w.key("CCA109", C.CREATE_EXTRA_SLOT)
-        self.assertEqual((old.target.dep, d9.target.dep), ("12:00", "13:05"))
+        self.assertEqual((old.target.dep, d9.target.dep), ("12:00", "13:00"))
         self.assertIn(RC.TIME_CALIBRATED, w.codes(old))
         hits = w.res.threshold_hits
         for k in ("time_override_min_acts", "weekday_add_min_weeks", "create_min_acts", "plan_attach"):
@@ -245,13 +245,13 @@ class TableATest(unittest.TestCase):
             "CA116", "CCA116", "ZBAA", "ZSSS", "15:00", {4})
         w3 = World(legs=[X.leg("CCA116", "ZBAA", "ZSSS", "08:00", "10:00", MWF)], rows=moved)
         self.assertEqual(sorted((d.target.dep, d.target.days) for d in w3.key("CCA116")),
-                         [("08:00", frozenset({0, 2})), ("15:05", frozenset({4}))])
+                         [("08:00", frozenset({0, 2})), ("15:00", frozenset({4}))])
         legs2 = [X.leg("CCA115", "ZBAA", "ZSSS", "08:00", "10:00", MWF)]
         double = X.series("CA115", "CCA115", "ZBAA", "ZSSS", "08:00", MWF) + X.series(
             "CA115", "CCA115", "ZBAA", "ZSSS", "15:00", {4})           # Fri twice a day
         w2 = World(legs=legs2, rows=double)
         self.assertEqual(sorted((d.category, d.target.dep, d.target.days) for d in w2.key("CCA115")),
-                         [(C.CREATE_EXTRA_SLOT, "15:05", frozenset({4})), (C.CREATE_PLAN, "08:00", frozenset(MWF))])
+                         [(C.CREATE_EXTRA_SLOT, "15:00", frozenset({4})), (C.CREATE_PLAN, "08:00", frozenset(MWF))])
         self.assertTrue([d for d in w2.key("CCA115") if d.details.get("fr24_extra_slot")])
 
 
@@ -331,7 +331,7 @@ class TableCDTest(unittest.TestCase):
                 + [X.row(None, "CCA123R", "ZBAA", "ZBAD", X.ts(2026, 11, 5, 8), source="reg:B-1")])
         w = World(rows=rows)
         c = w.key("CCA301")[0]
-        self.assertEqual((c.category, c.target.days, c.target.dep), (C.CREATE_FR24, frozenset(MWF), "08:05"))
+        self.assertEqual((c.category, c.target.days, c.target.dep), (C.CREATE_FR24, frozenset(MWF), "08:00"))
         self.assertIn(RC.FR24_ONLY_ROUTE, w.codes(c))
         self.assertEqual(w.key("CCA302")[0].category, C.CHARTER)
         self.assertEqual(len(w.key("CCA302")[0].evidence.dates), 2)

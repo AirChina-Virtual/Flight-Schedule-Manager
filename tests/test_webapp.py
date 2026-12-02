@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -937,7 +938,13 @@ class TestRendererShared(unittest.TestCase):
         self.assertNotIn("__JS__", html)
 
     def test_payload_for_run(self):
-        with tempfile.TemporaryDirectory() as t:
+        class FixedTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2099,1,2,3,tzinfo=tz)
+
+        # Both renderings must represent the same export instant, even across a second boundary.
+        with tempfile.TemporaryDirectory() as t, mock.patch("vcca.report_summary._dt.datetime",FixedTime):
             out = Path(t) / "s" / "output"
             meta, ds, vs = W.world()
             for run, (m, d) in ((RUN, (meta, ds)), (PREV, W.previous_world())):

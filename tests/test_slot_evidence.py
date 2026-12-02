@@ -97,6 +97,12 @@ class SlotEvidence(unittest.TestCase):
         self.assertEqual((x["reason"],x.get("target_reason"),x.get("fleet_reason")),
                          ("unresolved_flight","target_identity_unproven","no_complete_fleet_snapshot"))
 
+    def test_uncertain_flight_near_original_clock_blocks_a_negative_despite_distant_plan(self):
+        self.target(["2026-11-15"])
+        s = self.row("19:45",{5},plans=[self.window("15:35","17:35",{6})])
+        e, = self.calc([s],unsure=[ts("2026-11-14","10:45")])
+        self.assertTrue(any(x.get("reason")=="unresolved_flight" for x in e["exceptions"]))
+
     def test_saved_mixed_and_all_flown_columns_decode_by_week(self):
         self.fleet()
         self.target(["2026-11-05","2026-11-12"])

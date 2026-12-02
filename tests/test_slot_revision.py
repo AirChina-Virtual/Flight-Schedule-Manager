@@ -37,6 +37,86 @@ def history():
 
 
 class Revision(unittest.TestCase):
+    def test_numbered_receipt_replaces_only_its_own_unverified_legacy_seed(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)/"fr.db"
+            with FR24Store(db) as old:
+                old.conn.execute("DROP TABLE slot_number_sightings")
+                for i in range(4):
+                    r = flight(i)
+                    old.upsert_rows([r],source="reg:B-1",seen_at=T-300)
+                    old.upsert_rows([dict(r,real_dep=None)],source="flight:CA1001",seen_at=T-200)
+            with FR24Store(db) as st:
+                def audit():
+                    return st.read_slot_history(st.build_rows(),season=(START,T)).qualified_numbers
+                for i in range(4):
+                    self.assertNotIn("CCA1001",audit())  # even three receipts cannot clear another ID's unknown
+                    r = flight(i)
+                    page = FetchResult("B-1","reg",200,[r],fetched_at=T+i)
+                    st.upsert_rows([r],source="reg:B-1",seen_at=T+i,fetch_result=page)
+                self.assertEqual(audit().get("CCA1001"),"CA1001")
+
+    def test_new_receipt_for_the_same_id_can_correct_a_legacy_takeoff_minute(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)/"fr.db"
+            with FR24Store(db) as old:
+                old.conn.execute("DROP TABLE slot_number_sightings")
+                r = flight(0)
+                for at in (T-200,T-100):
+                    old.upsert_rows([r],source="reg:B-1",seen_at=at)
+            with FR24Store(db) as st:
+                for i in range(3):
+                    r = flight(i)
+                    if i==0:
+                        r["real_dep"] += 60
+                    p = FetchResult("B-1","reg",200,[r],fetched_at=T+i)
+                    st.upsert_rows([r],source="reg:B-1",seen_at=T+i,fetch_result=p)
+                h = st.read_slot_history(st.build_rows(),season=(START,T))
+                self.assertEqual(h.qualified_numbers.get("CCA1001"),"CA1001")
+                wrong = dict(flight(0),real_dep=flight(0)["real_dep"]+60)
+                st.upsert_rows([wrong],source="reg:B-1",seen_at=T+60,
+                               fetch_result=FetchResult("B-1","reg",200,[wrong],history_page_ok=False))
+                self.assertEqual(st.read_slot_history(st.build_rows(),season=(START,T)).qualified_numbers.get("CCA1001"),
+                                 "CA1001")
+
+    def test_incomplete_or_diverted_receipt_cannot_rescue_a_legacy_unknown(self):
+        for change in ({"dest_icao":None},{"status_generic":"diverted"},{"dest_icao":"ZGGG"}):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as td:
+                db = Path(td)/"fr.db"
+                with FR24Store(db) as old:
+                    old.conn.execute("DROP TABLE slot_number_sightings")
+                    for at in (T-200,T-100):
+                        old.upsert_rows([flight(0)],source="reg:B-1",seen_at=at)
+                with FR24Store(db) as st:
+                    for i in range(4):
+                        r = dict(flight(i),**change) if not i else flight(i)
+                        st.upsert_rows([r],source="reg:B-1",seen_at=T+i,fetch_result=FetchResult("B-1","reg",200,[r]))
+                    self.assertNotIn("CCA1001",st.read_slot_history(st.build_rows(),season=(START,T)).qualified_numbers)
+
+    def test_deployed_ledger_resolves_readonly_and_the_first_writer_keeps_that_receipt(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)/"fr.db"
+            r = flight(0)
+            def audit(st):
+                return st.read_slot_history(st.build_rows(),season=(START,T)).qualified_numbers.get("CCA1001")
+            with FR24Store(db) as st:
+                st.upsert_rows([r],source="reg:B-1",seen_at=T-200)
+                st.log_fetch("B-1","reg",T-200,200,1)
+                st.set_meta("slot_legacy_fetch_id",str(st.conn.execute("SELECT max(id) FROM fetch_log").fetchone()[0]))
+                for i in range(3):
+                    f = flight(i)
+                    st.upsert_rows([f],source="reg:B-1",seen_at=T+i,fetch_result=FetchResult("B-1","reg",200,[f]))
+                # Deployed R1 format: a seeded blank stayed blank even after receipt of f0.
+                st.conn.execute("ALTER TABLE slot_number_sightings DROP COLUMN seed_unknown")
+                st.conn.execute("UPDATE slot_number_sightings SET number='' WHERE fr24_id='f0'")
+            with FR24Store(db,readonly=True) as st:
+                self.assertEqual(audit(st),"CA1001")
+                self.assertEqual(len(st.conn.execute("PRAGMA table_info(slot_number_sightings)").fetchall()),7)
+            with FR24Store(db) as st:
+                st.upsert_rows([r],source="reg:B-1",seen_at=T+90,
+                               fetch_result=FetchResult("B-1","reg",200,[r],history_page_ok=False))
+                self.assertEqual(audit(st),"CA1001")
+
     def test_import_date_is_not_an_operating_date_and_plan_period_gaps_survive(self):
         cfg = S.cfg()
         # Plan Monday 23:55 UTC; library Tuesday 00:05 UTC, both on Tuesday in Beijing.

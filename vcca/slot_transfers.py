@@ -5,7 +5,7 @@ from itertools import combinations
 from . import util_time as ut
 from .models import DecisionCategory as C, ReasonCode as RC
 from .reconcile import CREATE_CATS, _day_shift
-from .slot_actions import covered_by, current_rate, held, move_labels, scope, sequence, supported, window
+from .slot_actions import covered_by, create_weekdays, current_rate, held, move_labels, scope, sequence, supported, window
 from .slot_history import DAY
 from .slot_inputs import _utc_bound
 
@@ -80,7 +80,8 @@ def settle(rows,cfg,cutoff,effective):
             d.add_reason(RC.SLOT_CONFLICT,review=True,scope=scope(days))
             keep = t.days-days
             if not d.current:
-                good = supported(r,t,cfg,cutoff)
+                good = create_weekdays(r,t,cfg,cutoff)
+                keep &= good.keys()
                 if keep and sum(len(good.get(w,())) for w in keep)>=r.minimum:
                     d.target = replace(t,days=frozenset(keep))
                 else:

@@ -6,9 +6,9 @@ from dataclasses import replace
 
 from . import util_time as ut
 from .models import Bank, DecisionCategory as C, EvidenceState as S, ReasonCode as RC
-from .reconcile import _callsign_ok, _day_shift, _within, calibrate_slots, pair_slots
+from .reconcile import _callsign_ok, _day_shift, calibrate_slots, pair_slots
 from .slot_actions import Row, finish, initial, window
-from .slot_evidence import Allocation, Coverage, Slot, Window, _banks, _possible, evaluate_route
+from .slot_evidence import Allocation, Coverage, Slot, Window, _banks, _possible, bank_pair, evaluate_route
 from .slot_history import DAY
 from .slot_inputs import library_window, plan_windows
 
@@ -29,7 +29,7 @@ class Lines:
             self.pre_od[number,*k[2:]].append((k,at))
         self.season = {}
         for k,flights in self.facts.flights.items():
-            fs = [f for f in flights if R.cfg.season_start_ts <= f.dep < R.cfg.season_end_ts]
+            fs = [f for f in flights if R.cfg.season_start_ts <= f.clock_dep < R.cfg.season_end_ts]
             if fs:
                 self.season[k] = fs
                 self.by_cs[k[1]].add(k)
@@ -76,13 +76,13 @@ class Lines:
             for f in self.season[k]:
                 if f.dep<self.recent or not f.seen or f.seen<self.fresh:
                     continue
-                svc = (f.dep+R.cfg.plan_tz_offset_min*60)//DAY
+                svc = (f.clock_dep+R.cfg.plan_tz_offset_min*60)//DAY
                 t = slot.window.on_service_day(svc,R.cfg.plan_tz_offset_min*60)
                 if t is None:
                     continue
                 arrival = t+((slot.window.arr-slot.window.dep)%1440)*60
-                if (k[2]==key[2] and abs(t-f.dep)<=R.th.plan_attach[0]*60
-                        or k[3]==key[3] and f.arr and abs(arrival-f.arr)<=R.th.plan_attach[1]*60):
+                if (k[2]==key[2] and abs(t-f.clock_dep)<=R.th.plan_attach[0]*60
+                        or k[3]==key[3] and f.clock_arr and abs(arrival-f.clock_arr)<=R.th.plan_attach[1]*60):
                     replaced.add((t//DAY+3)%7)
         if legs and not fs and slot.window.days and slot.window.days <= replaced:
             return C.RETIRE,RC.RETIRE_ROUTE_CHANGED,{"other_ods":[f"{k[2]}-{k[3]}" for k in legs]}
@@ -170,7 +170,8 @@ def prepare(R, groups, lines):
             # Matching and the saved weekday strip refer to the original time. A planned
             # micro-split retains each leg's own dates and time, not their bounding rectangle.
             orig = bounds if v else replace(bounds,dep=ps[0].dep,arr=ps[0].arr,days=ps[0].days)
-            row = Row(d,Slot(v.id if v else None,orig,ps,target=target),d.target,True,
+            positives = library_window(cfg,d.current) if v and promoted else None
+            row = Row(d,Slot(v.id if v else None,orig,ps,target=target,positive_window=positives),d.target,True,
                       create_as=C.CREATE_PLAN,minimum=R.th.create_min_acts)
             if g.is_single_day_only and not promoted and not v:
                 row.exception = (C.WATCH_PLAN,RC.SINGLE_DAY_IGNORED,{"why":"本季可信实飞不足"})
@@ -180,26 +181,40 @@ def prepare(R, groups, lines):
         available = lines.season.get(key,())
         assignments, counts = _banks(available,R.th)
         actual_days = defaultdict(set)
+        members = {}
         for f,b in zip(available,assignments):
             if b:
-                actual_days[b].add(((f.dep-b[0]*60+DAY//2)//DAY+3)%7)
-        banks = [Bank(ut.fmt_hm(b[0]),ut.fmt_hm(b[1]),acts=n,act_days=frozenset(actual_days[b]))
-                 for b,n in counts.items()]
+                actual_days[b].add(((f.clock_dep-b[0]*60+DAY//2)//DAY+3)%7)
+                members[bank_pair(f,R.th)] = b
+        banks = {b:Bank(ut.fmt_hm(b[0]),ut.fmt_hm(b[1]),acts=n,act_days=frozenset(actual_days[b]))
+                 for b,n in counts.items()}
         for v in vs:
             if v.id in used:
                 continue
             # These are proposals, not evidence. A bank never retires an unpaired ID.
-            bank = min(banks,key=lambda b:abs(ut.hm_circ_diff(v.dep,b.mode_dep))
-                       + abs(ut.hm_circ_diff(v.arr,b.mode_arr)),default=None) if v.dep and v.arr else None
+            bank = None
+            matched_pair = None
+            if banks and v.dep and v.arr:
+                vd,va = ut.parse_hhmm(v.dep),ut.parse_hhmm(v.arr)
+                def distance(pair):
+                    return abs(ut.circ_diff(vd,pair[0])),abs(ut.circ_diff(va,pair[1]))
+                dt,at = R.th.vamsys_bank_match
+                # Ties between observed pairs can put a cluster's representative outside the
+                # library tolerance, even when several members match the library exactly.
+                matched_pair = min((p for p in members if distance(p)[0]<=dt and distance(p)[1]<=at),
+                                   key=lambda p:(sum(distance(p)),p),default=None)
+                b = members[matched_pair] if matched_pair else min(banks,key=lambda p:(sum(distance(p)),p))
+                bank = banks[b]
             dep,arr,days = v.dep,v.arr,v.days
             if bank:
-                dep,arr = bank.mode_dep,bank.mode_arr
-                days = ut.shift_days(v.days,_day_shift(v.dep,dep)) | bank.act_days
+                if not matched_pair:
+                    dep,arr = bank.mode_dep,bank.mode_arr
+                days = ut.shift_days(v.days,_day_shift(v.dep,dep)) | ut.shift_days(bank.act_days,_day_shift(bank.mode_dep,dep))
             rec = R.rec(v.op,v.orig,v.dest,v.type,ev=ev,vfleets=v.fleet_ids)
             d = R.vroute_decision(v,cat_change=C.UPDATE,cat_same=C.KEEP_UNPLANNED,key=key,rtype=v.type,
                                   dep=dep,arr=arr,days=days,rec=rec,ev=ev,bank=bank)
-            if bank and _within(R.th.vamsys_bank_match,v.dep,v.arr,dep,arr):
-                d.add_reason(RC.VAMSYS_MATCHES_BANK,bank=bank.label)
+            if matched_pair:
+                d.add_reason(RC.VAMSYS_MATCHES_BANK,bank="-".join(ut.fmt_hm(m) for m in matched_pair))
             if not bank:  # without a proposed operation, there is no unplanned change to suppress
                 d.target = d.current
             w = library_window(cfg,d.current)
@@ -207,14 +222,14 @@ def prepare(R, groups, lines):
     return rows, plans
 
 
-def candidates(R, key, remaining, lines, plans, existing, gap, minority, coverage):
+def candidates(R, key, remaining, lines, plans, existing, gap, minority, coverage, unsettled):
     """Cluster only unclaimed movements. Each bank still has to pass its own final weekday gate."""
     if not remaining:
         return []
     cfg,ev = R.cfg,R.ev(key)
     op,cs,orig,dest = key
     fs = lines.season.get(key,())
-    weeks = len({ut.week_index(f.dep,cfg.season_start_ts) for f in fs})
+    weeks = len({ut.week_index(f.clock_dep,cfg.season_start_ts) for f in fs})
     qualifies = len(fs)>=R.th.fr24_add_min_acts and weeks>=R.th.fr24_add_min_weeks
     minimum = R.th.create_min_acts if qualifies and (key in plans or key not in existing) else 0
     rtype = "cargo" if cfg.is_cargo_op(op) else "scheduled"
@@ -222,11 +237,19 @@ def candidates(R, key, remaining, lines, plans, existing, gap, minority, coverag
     assigned,_ = _banks(remaining,R.th)
     grouped = defaultdict(list)
     for f,b in zip(remaining,assigned):
-        grouped[b].append(f)
+        if b:
+            grouped[b].append(f)
+    bank_days = {b:{((f.clock_dep-b[0]*60+DAY//2)//DAY+3)%7 for f in fs} for b,fs in grouped.items()}
+    for f,b in zip(remaining,assigned):
+        if b is None:
+            possible = [m for m,days in bank_days.items() if ((f.clock_dep-m[0]*60+DAY//2)//DAY+3)%7 in days
+                        and abs(ut.circ_diff(f.clock_dep//60%1440,m[0]))<=R.th.plan_attach[0]]
+            if len(possible)<=1:
+                grouped[possible[0] if possible else None].append(f)
     rows = []
     for mode,flights in sorted(grouped.items(),key=lambda pair:pair[0] or (-1,-1)):
         dep,arr = (ut.fmt_hm(m) for m in mode) if mode else ("","")
-        days = frozenset(((f.dep-(mode[0]*60 if mode else 0)+DAY//2)//DAY+3)%7 for f in flights)
+        days = frozenset(((f.clock_dep-(mode[0]*60-DAY//2 if mode else 0))//DAY+3)%7 for f in flights)
         d = R.create(C.CHARTER,key,rtype,dep,arr,days,rec,ev)
         w = window(d.target,Window(None,None,days,cfg.season_start_ts,cfg.season_end_ts))
         row = Row(d,Slot(None,w,candidate=True),d.target,create_as=C.CREATE_EXTRA_SLOT if key in plans
@@ -249,12 +272,13 @@ def candidates(R, key, remaining, lines, plans, existing, gap, minority, coverag
         if not any(f.dep>=lines.recent for f in flights):
             d.add_reason(RC.NOT_RECENT,last_date=dates[-1],days=R.th.recent_window_days)
             R.hits["recent_window_days(create)"] += 1
-        allocation = Allocation()
-        d.slot_evidence, = evaluate_route(key,[row.slot],flights,(),lines.history,lines.cutoff,{},cfg,
-                                          coverage=coverage,allocation=allocation)
-        row.claims = allocation.claims[0]
-        initial(row,cfg,lines.cutoff,R.eff)
         rows.append(row)
+    allocation = Allocation()
+    evidence = evaluate_route(key,[r.slot for r in rows],remaining,unsettled,lines.history,lines.cutoff,{},cfg,
+                              coverage=coverage,allocation=allocation)
+    for i,(row,e) in enumerate(zip(rows,evidence)):
+        row.d.slot_evidence, row.claims = e,allocation.claims[i]
+        initial(row,cfg,lines.cutoff,R.eff)
     return rows
 
 
@@ -320,7 +344,7 @@ def classify(R, groups, gaps):
             other = sum(f.dep>=lines.recent for f in alternatives[main])
             recent = sum(f.dep>=lines.recent for f in fs)
             if key not in known and (recent<=other or len(fs)<R.th.fr24_add_min_acts or len(
-                    {ut.week_index(f.dep,R.cfg.season_start_ts) for f in fs})<R.th.fr24_add_min_weeks):
+                    {ut.week_index(f.clock_dep,R.cfg.season_start_ts) for f in fs})<R.th.fr24_add_min_weeks):
                 minority = dict(callsign=cs,acts=len(fs),recent=recent,main=main[1],main_recent=other)
                 R.hits["mixed_op_minority"] += 1
         if key in known and alternatives:
@@ -328,7 +352,7 @@ def classify(R, groups, gaps):
                 row.d.add_reason(RC.MIXED_CARRIER,op=op,acts=len(lines.season.get(key,())),
                                  others={k[1]:len(v) for k,v in alternatives.items()})
         if key not in existing or rows or key in plans:
-            rows.extend(candidates(R,key,remaining,lines,plans,existing,gaps.get(key),minority,coverage))
+            rows.extend(candidates(R,key,remaining,lines,plans,existing,gaps.get(key),minority,coverage,a.unsettled))
         settle(rows,R.cfg,lines.cutoff,R.eff)
         for row in rows:
             finish(row,R.cfg,lines.cutoff)

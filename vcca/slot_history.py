@@ -153,6 +153,39 @@ def qualified_numbers(rows, history, season, ledger=()):
             if (n := _qualified_number(group))}
 
 
+# Old R1 tables did not distinguish an unknown seeded from coalesced legacy rows from
+# a raw numberless observation. Only IDs present before the R1 migration can be old seeds.
+LEGACY_SEED = """number='' AND EXISTS (SELECT 1 FROM flight_rows f
+    WHERE f.fr24_id=slot_number_sightings.fr24_id AND f.first_seen <=
+        (SELECT max(fetched_at) FROM fetch_log WHERE id <=
+          (SELECT CAST(value AS INTEGER) FROM meta WHERE key='slot_legacy_fetch_id')))"""
+
+
+def receipt_number(fid,cs,rec,status):
+    """None: cannot resolve this seed. Empty string: an identifiable raw flight explicitly had no number."""
+    if fid.startswith("nid:") or (rec.callsign or "").upper()!=cs:
+        return None
+    observed = number_sighting(fid,rec.dep,cs,rec.number,rec.reg,rec.orig,rec.dest,status,rec.source,rec.at,True)
+    return observed.number if observed and observed.identified else None
+
+
+def number_ledger(db, history, season):
+    fields = {r[1] for r in db.execute("PRAGMA table_info(slot_number_sightings)")}
+    seed = "seed_unknown" if "seed_unknown" in fields else LEGACY_SEED
+    for cs,num,fid,dep,reg,ind,identified,unknown,status in db.execute(f"""SELECT callsign,number,fr24_id,real_dep,
+            reg,independent,identified,{seed},CASE WHEN number='' THEN
+            (SELECT status_generic FROM flight_rows f WHERE f.fr24_id=slot_number_sightings.fr24_id) END
+            FROM slot_number_sightings
+            WHERE identified AND real_dep>=? AND real_dep<? ORDER BY callsign""",season):
+        rec = history.receipts.get(fid) if unknown else None
+        if (rec and season[0]<=rec.dep<season[1]
+                and (rec.source,rec.at) in history.successful and (rec.source,rec.at) not in history.repeated_batches):
+            replacement = receipt_number(fid,cs,rec,status)
+            if replacement is not None:
+                num = replacement
+        yield Sighting(cs,num,fid,dep,reg,ind,identified)
+
+
 @dataclass(slots=True)
 class History:
     latest: dict[str, int] = field(default_factory=dict)
@@ -260,7 +293,6 @@ def read_history(db, rows, *, season=None):
     if season:
         ledger = ()
         if "slot_number_sightings" in tables:
-            ledger = (Sighting(*r) for r in db.execute("""SELECT callsign,number,fr24_id,real_dep,reg,independent,identified
-                FROM slot_number_sightings WHERE identified AND real_dep >= ? AND real_dep < ? ORDER BY callsign""", season))
+            ledger = number_ledger(db,h,season)
         h.qualified_numbers = qualified_numbers(rows, h, season, ledger)
     return h

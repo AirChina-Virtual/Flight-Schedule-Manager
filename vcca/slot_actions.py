@@ -35,12 +35,12 @@ class Row:
 
     def samples(self, t, cfg):
         """Evidence at the proposed clock pair, keyed by its *scheduled* UTC weekday."""
-        w = window(t, self.slot.window)
+        w = window(t, self.slot.positive_window or self.slot.window)
         out = defaultdict(dict)
         if w.dep is None or w.arr is None:
             return out
         for service, f in self.claims:
-            day = (f.dep - w.dep*60 + DAY//2)//DAY
+            day = (f.clock_dep - w.dep*60 + DAY//2)//DAY
             dep = day*DAY + w.dep*60
             if w.active(dep) and within(dep, dep + ((w.arr-w.dep)%1440)*60, f, cfg.thresholds.plan_attach):
                 out[(day+3)%7][f.fid] = (day, f)
@@ -57,6 +57,10 @@ def supported(row, t, cfg, cutoff, *, min_weeks=1):
                 for _,f in hits.values())}
 
 
+def create_weekdays(row, t, cfg, cutoff):
+    return supported(row,t,cfg,cutoff,min_weeks=1 if row.planned else 2)
+
+
 def retime_supported(row, t, days, cfg, cutoff):
     # A library F can still be within tolerance of a nearby proposed clock.
     # It is not one of the M flights required to actually retime this ID.
@@ -66,6 +70,31 @@ def retime_supported(row, t, days, cfg, cutoff):
     th = cfg.thresholds
     return cutoff is not None and len(hits)>=th.time_override_min_acts and any(
         f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY for f in hits)
+
+
+def published_change(row, t, required, cfg, cutoff):
+    """Two nearby timetables can both be F. Require an observed old timetable followed by the new one."""
+    cur, th = row.d.current, cfg.thresholds
+    if cutoff is None:
+        return 0
+    def near(f,dst):
+        return (f.sched_dep is not None and f.sched_arr is not None
+                and abs(ut.circ_diff(f.sched_dep//60%1440,ut.parse_hhmm(dst.dep)))<=th.time_tolerance_min
+                and abs(ut.circ_diff(f.sched_arr//60%1440,ut.parse_hhmm(dst.arr)))<=th.time_tolerance_min)
+    offset = cfg.plan_tz_offset_min*60
+    shift = (ut.parse_hhmm(cur.dep)*60+offset)//DAY
+    original = [(service,f) for service,f in row.claims if (service-shift+3)%7 in cur.days]
+    suffix, weekdays = [], set()
+    for service,f in sorted(original,key=lambda p:p[1].clock_dep,reverse=True):
+        if not near(f,t) or near(f,cur):
+            break
+        suffix.append(f)
+        weekdays.add(((f.sched_dep-ut.parse_hhmm(t.dep)*60+DAY//2)//DAY+3)%7)
+    if (len(suffix)>=th.time_override_min_acts and required<=weekdays and any(near(f,cur) for _,f in original)
+            and any(f.dep>=cutoff-th.recent_window_days*DAY and f.seen and f.seen>=cutoff-th.fresh_max_days*DAY
+                    for f in suffix)):
+        return len(suffix)
+    return 0
 
 
 def held(row):
@@ -134,7 +163,7 @@ def initial(row, cfg, cutoff, effective):
             d.add_reason(RC.DATA_STALE)
         return
     if cur is None:
-        good = supported(row,t,cfg,cutoff)
+        good = create_weekdays(row,t,cfg,cutoff)
         days = t.days & good.keys()
         expired = False
         if row.planned and days:
@@ -194,6 +223,11 @@ def initial(row, cfg, cutoff, effective):
     drop = {w for w,v in day.items() if v["s"]=="S" and v["proof"]=="target"}
     absent = {w for w,v in day.items() if v["s"]=="A" and v["proof"]=="target"}
     pending = {w for w,v in day.items() if v["s"]=="M" or (v["s"]=="D" and v["proof"]=="target")}
+    if not row.planned and any(r.code==RC.VAMSYS_MATCHES_BANK for r in d.reasons):
+        # A single offset is still M on its day, but it isn't a proposed change to a
+        # matching library timetable. Only a substantiated partial move needs a handoff.
+        pending = {w for w in pending if day[w]["s"]!="M" or len({x["flight"] for x in e["exceptions"]
+                   if x["weekday"]==w and x.get("bank")})>=cfg.thresholds.time_override_min_acts}
     row.absent_days = absent
     if drop:
         stopped = {w for w in drop if day[w]["s"]=="S"}
@@ -202,14 +236,30 @@ def initial(row, cfg, cutoff, effective):
     if status == "moved":
         dep, arr = e["bank"].split("-")
         t = replace(t,dep=dep,arr=arr)
+    keep = cur.days-drop
+    published = 0
+    if not row.planned and status=="flown" and (t.dep,t.arr)==(cur.dep,cur.arr):
+        # A season-wide bank may still contain the old timetable after the operator
+        # moved it. Replace the matched proposal only for a proven published transition.
+        latest = max((f for _,f in row.claims if f.sched_dep is not None and f.sched_arr is not None),
+                     key=lambda f:f.sched_dep,default=None)
+        if latest:
+            dep,arr = latest.sched_dep//60%1440, latest.sched_arr//60%1440
+            dt,at = cfg.thresholds.vamsys_bank_match
+            if abs(ut.circ_diff(dep,ut.parse_hhmm(cur.dep)))>dt or abs(ut.circ_diff(arr,ut.parse_hhmm(cur.arr)))>at:
+                new = replace(t,dep=ut.fmt_hm(dep),arr=ut.fmt_hm(arr))
+                published = published_change(row,new,ut.shift_days(keep,_day_shift(cur.dep,new.dep)),cfg,cutoff)
+                if published:
+                    t = new
     new_clock = (t.dep,t.arr)!=(cur.dep,cur.arr)
     shift = _day_shift(cur.dep,t.dep)
-    keep = cur.days-drop
     required = ut.shift_days(keep,shift)
     good = supported(row,t,cfg,cutoff)
+    if not published and new_clock and status=="flown":
+        published = published_change(row,t,required,cfg,cutoff)
     if new_clock and (not all(day[w]["s"] in ("M","F") for w in keep)
                       or not required <= good.keys()
-                      or not retime_supported(row,t,required,cfg,cutoff)):
+                      or not (published or retime_supported(row,t,required,cfg,cutoff))):
         if status=="moved":
             held(row)
             d.add_reason(RC.SLOT_MOVED,review=True,bank=e["bank"],action="目标起降或星期无法确认，保持原值")
@@ -219,6 +269,9 @@ def initial(row, cfg, cutoff, effective):
         required = keep
     elif status == "moved":
         d.add_reason(RC.SLOT_MOVED,bank=e["bank"],action="调整原 ID")
+    elif published:
+        d.reasons[:] = [r for r in d.reasons if r.code!=RC.VAMSYS_MATCHES_BANK]
+        d.add_reason(RC.SCHEDULE_RETIMED,old=cur.dep,new=t.dep,acts=published)
     add = (supported(row,t,cfg,cutoff,min_weeks=cfg.thresholds.weekday_add_min_weeks).keys()
            & ut.shift_days(row.proposal.days,_day_shift(row.proposal.dep,t.dep))) - required
     if add:

@@ -24,7 +24,7 @@ class Allocations(unittest.TestCase):
         w = World(legs=[X.leg(cs,O,D,"06:00","08:00",{1})],rows=X.series("CA1457",cs,O,D,"09:00",{1}))
         old, = w.key(cs,C.WATCH_PLAN)
         new, = w.key(cs,C.CREATE_EXTRA_SLOT)
-        self.assertEqual((old.target.dep,new.target.dep,new.target.days),("06:00","09:05",{1}))
+        self.assertEqual((old.target.dep,new.target.dep,new.target.days),("06:00","09:00",{1}))
         self.assertEqual((old.csv_file,new.csv_file),(None,"04_routes_create"))
         self.assertEqual(w.idem(),{})
 

@@ -6,8 +6,9 @@ RADIUS = 12 * 3600
 
 
 def within(dep, arr, flight, tolerance):
-    return (flight.arr is not None and abs(dep - flight.dep) <= tolerance[0] * 60
-            and abs(arr - flight.arr) <= tolerance[1] * 60)
+    return (abs(dep-flight.clock_dep)<=tolerance[0]*60 and
+            (abs(arr-flight.clock_arr)<=tolerance[1]*60 if flight.clock_arr is not None
+             else flight.admitted==(dep,arr)))
 
 
 def _minimum(matrix):
@@ -54,13 +55,14 @@ def _minimum(matrix):
 
 def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False):
     """Return unique claims, ambiguous occurrence indices and all reserved flight indices."""
-    ordered = sorted(available, key=lambda f: flights[f].dep)
-    times = [flights[f].dep for f in ordered]
+    ordered = sorted(available, key=lambda f: flights[f].clock_dep)
+    times = [flights[f].clock_dep for f in ordered]
     edges, users = {}, defaultdict(list)
     for i, occ in enumerate(occurrences):
-        candidates = ordered[bisect_left(times, occ.ref-RADIUS):bisect_right(times, occ.ref+RADIUS)]
-        if in_tolerance_only:
-            candidates = [f for f in candidates if within(occ.ref, occ.ref_arr, flights[f], tolerance)]
+        anchors = occ.anchors()
+        candidates = {f for dep,_ in anchors for f in ordered[bisect_left(times,dep-RADIUS):bisect_right(times,dep+RADIUS)]}
+        if in_tolerance_only or occ.positive_only:
+            candidates = {f for f in candidates if any(within(d,a,flights[f],tolerance) for d,a in anchors)}
         if candidates:
             edges[i] = candidates
             for f in candidates:
@@ -93,8 +95,10 @@ def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False
         matrix = []
         for i in rows:
             occ = occurrences[i]
-            matrix.append([(abs(flights[f].dep-occ.ref) - unit
-                            - bonus * within(occ.ref, occ.ref_arr, flights[f], tolerance))
+            anchors = occ.anchors()
+            matrix.append([(min(abs(flights[f].clock_dep-d) for d,_ in anchors) - unit
+                            - bonus * any(within(d,a,flights[f],tolerance) for d,a in anchors)
+                            - (k+1)*bonus * (occ.library and within(occ.own,occ.own_arr,flights[f],tolerance)))
                            if f in edges[i] else bonus for f in cols] + [0]*n)
         optimum, choice, u, v = _minimum(matrix)
         for r, j in enumerate(choice):
@@ -103,7 +107,7 @@ def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False
                 if c >= m:
                     return None
                 a = flights[cols[c]]
-                return a.dep, a.arr, a.seen
+                return a.clock_dep, a.clock_arr, a.dep, a.seen
             if j < m:
                 claims[i] = cols[j]
                 reserved.add(cols[j])
@@ -123,20 +127,4 @@ def match(occurrences, flights, available, tolerance, *, in_tolerance_only=False
                         reserved.add(cols[c])
                     if signature(c) != signature(j):
                         ambiguous.add(i)
-        # An incomplete movement cannot displace an indisputable pair. If its unseen arrival
-        # could make a competing edge optimal, reserve the flight rather than inferring a second service.
-        for f in cols:
-            if flights[f].arr is None and len(users[f]) > 1:
-                reserved.add(f)
-                j = cols.index(f)
-                for i in users[f]:
-                    r = rows.index(i)
-                    if claims.get(i) == f:
-                        ambiguous.add(i)
-                    elif abs(occurrences[i].ref - flights[f].dep) <= tolerance[0]*60:
-                        sub = [line[:j]+line[j+1:] for k,line in enumerate(matrix) if k != r]
-                        if matrix[r][j] - bonus + _minimum(sub)[0] <= optimum:
-                            ambiguous.add(i)
-                            if f in claims.values():
-                                ambiguous.update(k for k,vv in claims.items() if vv == f)
     return {i:f for i,f in claims.items() if i not in ambiguous}, ambiguous, reserved

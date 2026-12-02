@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from .models import Priority, TargetKind, TargetState
-from .slot_history import number_sighting
+from .slot_history import LEGACY_SEED, Receipt, number_sighting, receipt_number
 
 if TYPE_CHECKING:
     from .config import Config
@@ -107,9 +107,14 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 
 _BATCH = 2000
 
-_NUMBER_UPSERT = """INSERT INTO slot_number_sightings AS old VALUES (?,?,?,?,?,?,?)
+_RESOLVE_SEED = """UPDATE slot_number_sightings SET number=?,seed_unknown=0
+    WHERE callsign=? AND fr24_id=? AND seed_unknown=1"""
+
+_NUMBER_UPSERT = """INSERT INTO slot_number_sightings AS old
+    (callsign,number,fr24_id,real_dep,reg,independent,identified,seed_unknown) VALUES (?,?,?,?,?,?,?,?)
     ON CONFLICT(callsign,fr24_id,real_dep) DO UPDATE SET
-    number=CASE WHEN old.number=excluded.number THEN old.number ELSE '' END,
+    number=CASE WHEN old.seed_unknown OR excluded.seed_unknown OR old.number=excluded.number
+                THEN old.number ELSE '' END,
     reg=coalesce(nullif(excluded.reg,''),old.reg), independent=max(old.independent,excluded.independent),
     identified=max(old.identified,excluded.identified)"""
 
@@ -236,9 +241,14 @@ class FR24Store:
             if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='slot_number_sightings'").fetchone():
                 self.conn.execute("""CREATE TABLE slot_number_sightings(
                     callsign TEXT, number TEXT NOT NULL, fr24_id TEXT, real_dep INTEGER, reg TEXT,
-                    independent INTEGER NOT NULL, identified INTEGER NOT NULL, PRIMARY KEY(callsign,fr24_id,real_dep)
+                    independent INTEGER NOT NULL, identified INTEGER NOT NULL, seed_unknown INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(callsign,fr24_id,real_dep)
                     ) WITHOUT ROWID""")
                 self._seed_number_sightings()
+            elif "seed_unknown" not in {r[1] for r in self.conn.execute("PRAGMA table_info(slot_number_sightings)")}:
+                self.conn.execute("ALTER TABLE slot_number_sightings ADD COLUMN seed_unknown INTEGER NOT NULL DEFAULT 0")
+                self.conn.execute(f"UPDATE slot_number_sightings SET seed_unknown=1 WHERE {LEGACY_SEED}")
+                self._resolve_old_numbers()
             self._commit()
         except BaseException:
             self._rollback()
@@ -405,18 +415,44 @@ class FR24Store:
 
     def _record_number_sightings(self, rows, source, at, good_page):
         """Keep the observed number (including missing) and independent discovery before flight_rows coalesces."""
+        if not good_page:
+            return
         observations = (number_sighting(r.get("id") or synthetic_id(r), r.get("real_dep"), r.get("callsign"),
                                        r.get("number"), r.get("registration"), r.get("origin_icao") or r.get("origin_iata"),
                                        r.get("dest_icao") or r.get("dest_iata"), r.get("status_generic"), source, at, good_page)
                         for r in rows)
-        self.conn.executemany(_NUMBER_UPSERT, filter(None, observations))
+        for s in observations:
+            if not s:
+                continue
+            if s.identified and not s.fid.startswith("nid:"):
+                # A corrected takeoff minute is still the same ID. Retire every seed alias
+                # without turning it into another independent discovery or clearing raw vetoes.
+                self.conn.execute(_RESOLVE_SEED,(s.number,s.cs,s.fid))
+            self.conn.execute(_NUMBER_UPSERT,(*s,False))
+
+    def _verified_batches(self):
+        return {(r[0],r[1]) for r in self.conn.execute("""
+            SELECT kind||':'||query,fetched_at FROM fetch_log
+            GROUP BY kind,query,fetched_at HAVING count(*)=1 AND rows>0 AND http_status BETWEEN 200 AND 299
+            AND error IS NULL AND id NOT IN (SELECT id FROM slot_unverified_fetch)""")}
+
+    def _resolve_old_numbers(self):
+        """First writer of the new column: save existing receipts before another fetch replaces them."""
+        verified = self._verified_batches()
+        for r in self.conn.execute("""SELECT r.fr24_id,r.real_dep,r.callsign,r.orig,r.dest,r.source,r.fetched_at,
+                r.real_arr,r.reg,r.number,f.status_generic FROM slot_actual_receipts r JOIN flight_rows f USING(fr24_id)
+                WHERE EXISTS (SELECT 1 FROM slot_number_sightings s WHERE s.callsign=upper(r.callsign)
+                    AND s.fr24_id=r.fr24_id AND s.seed_unknown=1)"""):
+            fid,rec,status = r[0],Receipt(*r[1:-1]),r[-1]
+            if (rec.source,rec.at) in verified:
+                cs = rec.callsign.upper()
+                number = receipt_number(fid,cs,rec,status)
+                if number is not None:
+                    self.conn.execute(_RESOLVE_SEED,(number,cs,fid))
 
     def _seed_number_sightings(self):
         """First writer only: retain evidence still recoverable before new fetches replace old receipts."""
-        verified = {(r[0],r[1]) for r in self.conn.execute("""
-            SELECT kind||':'||query,fetched_at FROM fetch_log WHERE kind IN ('board','reg')
-            GROUP BY kind,query,fetched_at HAVING count(*)=1 AND rows>0 AND http_status BETWEEN 200 AND 299
-            AND error IS NULL AND id NOT IN (SELECT id FROM slot_unverified_fetch)""")}
+        verified = self._verified_batches()
         ambiguous = {r[0] for r in self.conn.execute("""SELECT fetched_at FROM fetch_log
             WHERE kind IN ('flight','reg','board') GROUP BY fetched_at HAVING count(*)>1""")}
         old = self.conn.execute("""SELECT r.fr24_id,r.real_dep,r.callsign,r.number,r.reg,r.orig,r.dest,
@@ -433,7 +469,7 @@ class FR24Store:
                 sighting = number_sighting(fid, dep, cs, num if original else None, reg, orig, dest, status,
                                            source, at, original and (source, at) in verified)
                 if sighting is not None:
-                    yield sighting
+                    yield (*sighting, not original)
         self.conn.executemany(_NUMBER_UPSERT, observations())
 
     def read_slot_history(self, rows, *, season=None):

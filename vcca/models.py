@@ -205,6 +205,7 @@ class ReasonCode(StrEnum):
     MIXED_OP_MINORITY = "MIXED_OP_MINORITY"
     SLOT_DUPLICATE = "SLOT_DUPLICATE"
     SLOT_MOVED = "SLOT_MOVED"
+    SCHEDULE_RETIMED = "SCHEDULE_RETIMED"
     SLOT_ABSENT = "SLOT_ABSENT"
     SLOT_STOPPED = "SLOT_STOPPED"
     SLOT_EVIDENCE_INSUFFICIENT = "SLOT_EVIDENCE_INSUFFICIENT"
@@ -218,6 +219,7 @@ class ReasonCode(StrEnum):
 REASON_TEXT: dict[str, str] = {
     ReasonCode.SLOT_DUPLICATE: "时段重复，承接的库行：{ids}",
     ReasonCode.SLOT_MOVED: "实飞偏时：{bank}（{action}）",
+    ReasonCode.SCHEDULE_RETIMED: "FR24 排班已从 {old} 改到 {new}，新排班连续执行 {acts} 班",
     ReasonCode.SLOT_ABSENT: "时段未执行：{scope}",
     ReasonCode.SLOT_STOPPED: "季中停飞：{scope}",
     ReasonCode.SLOT_EVIDENCE_INSUFFICIENT: "时段证据不足：{why}",

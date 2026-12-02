@@ -110,7 +110,7 @@ class SlotActions(unittest.TestCase):
         rows = X.series("CA1457","CCA1457",ORIG,DEST,"01:00",{1})
         d = self.world("CCA1457",days={0},plan_time="23:00",library_time="23:00",rows=rows)
         self.assertEqual((d.slot_evidence["status"],d.category,d.target.dep,d.target.days),
-                         ("moved",C.UPDATE,"01:05",{1}))
+                         ("moved",C.UPDATE,"01:00",{1}))
         self.assertEqual(d.confidence,"medium")
 
     def test_line_retire_requires_coverage_for_the_entire_claim(self):

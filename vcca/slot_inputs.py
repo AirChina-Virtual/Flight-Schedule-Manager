@@ -102,7 +102,10 @@ def collect_facts(cfg, rows, i2i, history):
         arr = _int(rec.arr if rec else r.get("real_arr"))
         arr = arr if arr and arr >= dep else None
         number = upper(rec.number if rec else num)
-        flight = Movement(fid, dep, arr, reg, history.positive_at(r), reg_pool.setdefault(number, number))
+        sd, sa = _int(r.get("sched_dep")), _int(r.get("sched_arr"))
+        sd = sd if sd and sd > 0 else None
+        sa = sa if sd and sa and sa >= sd else None
+        flight = Movement(fid,dep,arr,reg,history.positive_at(r),reg_pool.setdefault(number,number),sd,sa)
         token = (reg, dep, orig, dest) if reg else (fid,)
         token = ids.setdefault(fid, token)
         if token in physical:
@@ -112,9 +115,11 @@ def collect_facts(cfg, rows, i2i, history):
                 pending({key[1]}, orig, dest, dep)
                 conflicts.add(token)  # neither record is authoritative
             else:
-                physical[token] = (key, Movement(old.fid, dep, arr or old.arr, reg or old.reg,
-                                                  max(old.seen or 0, flight.seen or 0) or None,
-                                                  old.number or flight.number))
+                timetable = _schedule(old,flight)
+                physical[token] = (key, replace(old,arr=arr or old.arr,reg=reg or old.reg,
+                                                seen=max(old.seen or 0,flight.seen or 0) or None,
+                                                number=old.number or flight.number,
+                                                sched_dep=timetable.sched_dep,sched_arr=timetable.sched_arr))
         else:
             physical[token] = key, flight
     del ids
@@ -139,7 +144,9 @@ def collect_facts(cfg, rows, i2i, history):
                     continue
                 if len(matches)==1:
                     k, old = matches[0], physical[matches[0]][1]
-                    physical[k] = key,replace(old,arr=old.arr or f.arr,seen=max(old.seen or 0,f.seen or 0) or None)
+                    timetable = _schedule(old,f)
+                    physical[k] = key,replace(old,arr=old.arr or f.arr,seen=max(old.seen or 0,f.seen or 0) or None,
+                                              sched_dep=timetable.sched_dep,sched_arr=timetable.sched_arr)
                 else:
                     pending({key[1]},key[2],key[3],f.dep)
                 del physical[token]
@@ -162,6 +169,11 @@ def collect_facts(cfg, rows, i2i, history):
     facts.history = replace(history, flight_sources=sources, receipts={}, successful=set(), qualified_numbers={},
                             overlapping_batches=set(), repeated_batches=set(), sample_batches=set())
     return facts
+
+
+def _schedule(a,b):
+    """Select one observed timetable; never splice different schedules across duplicate records."""
+    return max((a,b),key=lambda f:(f.sched_dep is not None, f.seen or 0, f.sched_arr is not None))
 
 
 def _bounds(cfg, leg, utc_dates):
